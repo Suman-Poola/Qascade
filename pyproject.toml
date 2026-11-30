@@ -49,6 +49,7 @@ test = [
     "pytest>=8",
     "pytest-cov>=5",
     "pytest-xdist>=3.5",
+    "pytest-github-actions-annotate-failures>=0.3",
     "qiskit-aer>=0.17",
     "qiskit-ibm-runtime>=0.40",
 ]

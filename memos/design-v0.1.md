@@ -22,6 +22,7 @@ Five lines for a new user:
 ```python
 from qascade import BoostedQCNNClassifier
 from sklearn.datasets import make_moons
+
 X, y = make_moons(200, noise=0.2, random_state=0)
 model = BoostedQCNNClassifier(n_estimators=10, random_state=0).fit(X, y)
 print(model.score(X, y))
