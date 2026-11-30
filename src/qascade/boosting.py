@@ -95,16 +95,16 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     misleading; the number of fitted stages is ``n_estimators_``, as in scikit-learn's
     ``GradientBoostingRegressor``.
 
-    ``check_sample_weight_equivalence_on_dense_data`` is excused for the regressor when the
+    ``check_sample_weight_equivalence_on_dense_data`` is excused for both boosters when the
     weak learner is a decision tree. Pseudo-residuals are not integers, so the weighted and
     the repeated fit accumulate the tree's split criterion with different rounding, and
     splits that tie exactly on the training rows (common with 15 samples and 30 features)
     are then broken differently. The trees agree on every training row but not on the
     zero-weight rows that the check also predicts; a single ``DecisionTreeRegressor`` fitted
     to the same non-integer targets fails the check in the same way. With a tie-free learner
-    such as ``Ridge`` the regressor passes it. The classifier is exposed to the same
-    tie-breaking but happens to pass on the check's fixed data, so it is not listed (the
-    checks treat an unexpected pass as a failure).
+    such as ``Ridge`` both boosters pass it. Whether a tie occurs depends on the platform's
+    floating-point arithmetic: on the check's fixed data the classifier passes on Linux and
+    Windows but fails on macOS (arm64), so the check can pass or fail.
 
     Examples
     --------
@@ -119,7 +119,7 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
         )
     }
     tree_learner = isinstance(getattr(estimator, "weak_learner", None), BaseDecisionTree)
-    if tree_learner and not getattr(estimator, "_classification", False):
+    if tree_learner:
         reason = (
             "Tree weak learners break exact split ties by floating-point rounding, which "
             "differs between weighted and repeated non-integer pseudo-residuals; the trees "

@@ -1,0 +1,312 @@
+# User guide
+
+This guide explains the ideas behind Qascade and how to control them. Every code block runs
+as written. The class and function signatures are in the [API reference](api.md).
+
+## The boosting loop
+
+Qascade implements Friedman-style functional gradient boosting. Starting from a constant
+prediction `F_0`, each stage `m` does the following:
+
+1. Compute pseudo-residuals, the negative gradient of the loss at the current prediction.
+2. Fit a weak learner `h_m` to the residuals by least squares, on a row and feature subsample.
+3. Find the step `gamma_m` that minimises the loss along `h_m` (the line search).
+4. Update `F_m(x) = F_{m-1}(x) + learning_rate * gamma_m * h_m(x)`.
+
+The default weak learner is a small QCNN. Because a circuit's expectation value lies in
+[-1, 1] while residuals do not, each learner standardises its target and fits a closed-form
+affine readout, and the line search rescales each stage.
+
+```python
+from qascade import BoostedQCNNRegressor
+from sklearn.datasets import make_regression
+
+X, y = make_regression(60, n_features=3, noise=0.1, random_state=0)
+reg = BoostedQCNNRegressor(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+print(reg.n_estimators_, reg.score(X, y))
+```
+
+`BoostedQCNNClassifier` handles binary problems with the logistic loss and multiclass problems
+with the multinomial loss (one learner per class per stage). It provides `predict_proba`,
+`decision_function` and the staged variants.
+
+```python
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+
+X, y = make_moons(100, noise=0.2, random_state=0)
+clf = BoostedQCNNClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+print(clf.predict_proba(X[:3]))
+print([round(float((p == y).mean()), 2) for p in clf.staged_predict(X)])
+```
+
+### Losses
+
+Regression losses are `"squared_error"` (default), `"absolute_error"` and `"huber"`.
+Classification uses `"log_loss"`. You can also pass an instance of a loss class from
+`qascade.losses`, including `CustomLoss` for a loss of your own. The gradient function returns
+the derivative of the loss with respect to the raw prediction.
+
+```python
+import numpy as np
+from qascade import BoostedQCNNRegressor
+from qascade.losses import CustomLoss
+from sklearn.datasets import make_regression
+
+X, y = make_regression(40, n_features=2, noise=0.1, random_state=0)
+quartic = CustomLoss(lambda y, f: (y - f) ** 4, lambda y, f: -4 * (y - f) ** 3, name="quartic")
+reg = BoostedQCNNRegressor(loss=quartic, n_estimators=3, max_iter=5, random_state=0).fit(X, y)
+print(np.isfinite(reg.predict(X)).all())
+```
+
+### Optimisers
+
+Each weak learner is trained with the optimiser named by `optimizer`: `"adam"` (default, uses
+gradients), `"spsa"` (two function values per iteration, no gradients needed), `"cobyla"` or
+`"lbfgs"`, or an instance from `qascade.optimizers`. `max_iter` is the number of optimiser
+iterations per learner.
+
+## Weak learners
+
+### Quantum circuits
+
+Without a `weak_learner`, each stage trains a `QCNNRegressor` built from `n_qubits`, `depth`,
+`conv_reps`, `share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`,
+`pass_manager` and `precision`. Features are scaled to [0, pi] using the training rows and
+encoded as rotation angles. Every qubit count of at least two works, not only powers of two.
+
+### Classical weak learners
+
+Any scikit-learn regressor can be the weak learner. The boosting logic is unchanged, which
+gives a like-for-like classical control, and it lets you test a pipeline quickly without any
+circuit simulation. When `weak_learner` is given, the circuit-related parameters are ignored.
+
+```python
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_moons(100, noise=0.2, random_state=0)
+control = BoostedQCNNClassifier(
+    n_estimators=5, weak_learner=DecisionTreeRegressor(max_depth=1), random_state=0
+).fit(X, y)
+print(control.score(X, y), control.n_circuit_executions_)
+```
+
+### Custom circuits
+
+`qascade.learners.CircuitRegressor` trains any parameterised Qiskit circuit and can be passed as
+a `weak_learner`. `qascade.circuits` provides the building blocks (`angle_feature_map`,
+`qcnn_ansatz`, `build_qcnn`).
+
+## Feature subspaces
+
+A learner with `q` qubits can encode at most `q` features per rotation axis. With
+`max_features=None` the booster gives each stage a random feature subset no larger than the
+learner's capacity, redrawn every stage, so a problem with many features does not need that
+many qubits. `max_features` also accepts an integer, a fraction in (0, 1] or `"sqrt"`.
+
+The subsets give a coarse `feature_importances_`: each stage's training-loss reduction is split
+equally among the features it used, summed and normalised. For a more reliable measure use
+`sklearn.inspection.permutation_importance`.
+
+```python
+from qascade import BoostedQCNNRegressor
+from sklearn.datasets import make_regression
+
+X, y = make_regression(60, n_features=8, n_informative=2, noise=0.1, random_state=0)
+reg = BoostedQCNNRegressor(n_estimators=4, n_qubits=2, max_iter=5, random_state=0).fit(X, y)
+print(reg.feature_importances_.round(2))
+```
+
+Setting `subsample` below 1 also draws a row subset per stage and records the out-of-bag
+improvement in `oob_improvement_`.
+
+## Line search and the corrective step
+
+With `line_search=True` (default) each stage's step is the loss minimiser along the learner's
+output; with `False` the step is 1. This costs no circuit executions.
+
+With `corrective=True`, after each stage all stage weights are re-optimised jointly, minimising
+the loss plus `corrective_l2` times the squared norm of the weights. The learners' outputs on
+the training rows are cached, so this runs entirely on a classical computer and costs no
+further circuit executions. Only the stage weights change, not the circuit parameters.
+Staged predictions remain exact.
+
+```python
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+
+X, y = make_moons(100, noise=0.2, random_state=0)
+plain = BoostedQCNNClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+corr = BoostedQCNNClassifier(n_estimators=4, max_iter=10, corrective=True, random_state=0)
+corr.fit(X, y)
+print(plain.n_circuit_executions_, corr.n_circuit_executions_)
+```
+
+## Budgets
+
+Circuit cost is reported in hardware-equivalent circuit executions, defined identically for
+both engines so that budgets are comparable across backends. One expectation value is one
+execution; a gradient costs two additional executions for every shifted gate occurrence per
+sample, which is what the parameter-shift rule needs on hardware.
+
+After fitting, `model.n_circuit_executions_` holds the total and `model.usage_` a
+`ResourceUsage` with the breakdown. Predicting also runs circuits on hardware, and a learner's
+`usage_` keeps counting during `predict`.
+
+Set `max_circuit_executions` to stop boosting before a stage starts once the total reaches the
+budget. A budget of zero gives a zero-stage model that predicts the baseline.
+
+```python
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+
+X, y = make_moons(100, noise=0.2, random_state=0)
+model = BoostedQCNNClassifier(
+    n_estimators=20, max_iter=5, max_circuit_executions=50_000, random_state=0
+).fit(X, y)
+print(model.n_estimators_, model.n_circuit_executions_)
+print(model.usage_.as_dict())
+```
+
+## Engines and Qiskit backends
+
+Two engines sit behind one interface:
+
+- With `estimator=None` (default), a built-in NumPy statevector simulator is used. It is exact,
+  noiseless and fast, with adjoint gradients.
+- With any Qiskit `BaseEstimatorV2` as `estimator`, Qascade uses a primitives engine with
+  batched parameter-shift gradients. This covers the reference `StatevectorEstimator`, Aer,
+  fake-backend noise models and IBM Runtime. Version 1 primitives are not supported.
+
+```python
+from qiskit.primitives import StatevectorEstimator
+from qascade import BoostedQCNNRegressor
+from sklearn.datasets import make_regression
+
+X, y = make_regression(30, n_features=2, noise=0.1, random_state=0)
+reg = BoostedQCNNRegressor(
+    n_estimators=2, n_qubits=2, max_iter=3, estimator=StatevectorEstimator(), random_state=0
+).fit(X, y)
+print(reg.n_circuit_executions_)
+```
+
+For hardware, pass a `pass_manager` (for example from `generate_preset_pass_manager`) so that
+circuits are transpiled once to the backend's native gates, and `precision` to set the target
+precision of each estimate. `precision` is passed as the run-level argument of the estimator,
+never per circuit, as IBM Runtime requires. Both only apply together with an Estimator
+primitive; passing them with `estimator=None` raises an error.
+
+```python
+from qiskit.primitives import StatevectorEstimator
+from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+from qascade import BoostedQCNNRegressor
+from sklearn.datasets import make_regression
+
+backend = GenericBackendV2(num_qubits=4, seed=0)
+pm = generate_preset_pass_manager(optimization_level=1, backend=backend)
+X, y = make_regression(20, n_features=2, noise=0.1, random_state=0)
+reg = BoostedQCNNRegressor(
+    n_estimators=1,
+    n_qubits=2,
+    max_iter=2,
+    estimator=StatevectorEstimator(),
+    pass_manager=pm,
+    precision=0.0,
+    random_state=0,
+).fit(X, y)
+print(reg.n_circuit_executions_)
+```
+
+Gradients through a primitive use parameter shift, which needs two circuits per gate per
+sample, so primitives are much slower than the built-in simulator. Use the built-in engine
+while developing, and the circuit-execution count to plan hardware runs. Circuits with gates
+that are not Pauli rotations need the `"spsa"` optimiser, and Qascade says so in its error
+message.
+
+## Saving and loading
+
+```python
+import tempfile
+from pathlib import Path
+
+from qascade import BoostedQCNNClassifier, load_model
+from sklearn.datasets import make_moons
+
+X, y = make_moons(60, noise=0.2, random_state=0)
+model = BoostedQCNNClassifier(n_estimators=2, max_iter=3, random_state=0).fit(X, y)
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "model.qascade"
+    model.save(path)  # or qascade.save_model(model, path)
+    restored = load_model(path)
+    print((restored.predict(X) == model.predict(X)).all())
+```
+
+A saved model is one zip file holding `manifest.json` (format version, the versions of
+Qascade, Qiskit, scikit-learn, NumPy and Python that wrote it, class name and parameters) and
+`model.joblib`. Backend objects (`estimator`, `pass_manager`) are never written, because a
+backend connection is a shared resource. A loaded model uses the built-in simulator unless you
+pass the backend again: `load_model(path, estimator=my_estimator)`. A mismatch in the Qascade
+major or minor version on load gives a warning.
+
+!!! warning "Only load files you trust"
+    The model file contains a pickle. Loading it can execute arbitrary code. Never call
+    `load_model` on a file from an untrusted source.
+
+## Early stopping
+
+Set `n_iter_no_change` to an integer to hold out `validation_fraction` of the training rows
+(stratified for classifiers). Boosting stops when the validation loss has not improved by
+`tol` for that many stages, and the model keeps the stages up to the best one.
+
+```python
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_moons(200, noise=0.3, random_state=0)
+model = BoostedQCNNClassifier(
+    n_estimators=50,
+    weak_learner=DecisionTreeRegressor(max_depth=1),
+    n_iter_no_change=3,
+    validation_fraction=0.2,
+    random_state=0,
+).fit(X, y)
+print(model.n_estimators_, model.validation_score_.shape)
+```
+
+## Reproducibility
+
+With the built-in engine, results are deterministic given `random_state`. One entropy value is
+fixed at the first `fit`, and each stage derives its own generator from it and its stage
+index. As a consequence, results do not depend on `n_jobs`, and `warm_start=True` with a larger
+`n_estimators` continues exactly as a single longer fit would have.
+
+Qascade never seeds NumPy's global generator. On a sampling backend or real hardware, results
+also depend on the backend's own randomness.
+
+```python
+import numpy as np
+from qascade import BoostedQCNNClassifier
+from sklearn.datasets import make_moons
+
+X, y = make_moons(60, noise=0.2, random_state=0)
+short = BoostedQCNNClassifier(n_estimators=2, max_iter=3, warm_start=True, random_state=0)
+short.fit(X, y)
+short.set_params(n_estimators=4).fit(X, y)
+direct = BoostedQCNNClassifier(n_estimators=4, max_iter=3, random_state=0).fit(X, y)
+print(np.allclose(short.decision_function(X), direct.decision_function(X)))
+```
+
+## scikit-learn conventions
+
+The boosters follow scikit-learn conventions and are checked with `check_estimator`. A few
+checks cannot apply and are excused in `qascade.boosting.expected_failed_checks`: the
+sample-weight equivalence check for the regressor with a decision-tree weak learner (trees
+break exact split ties by rounding, which differs between weighted and repeated residuals), and
+`check_non_transformer_estimators_n_iter` (`max_iter` configures the default learner's
+optimiser, and the stage count is `n_estimators_`). See the [decision log](decisions.md) for
+details.

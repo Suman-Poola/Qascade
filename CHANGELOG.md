@@ -9,4 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Initial development.
+- `BoostedQCNNRegressor` and `BoostedQCNNClassifier`: Friedman-style gradient boosting of
+  small quantum convolutional neural networks with a scikit-learn API, including binary and
+  multinomial classification, `staged_predict`, `feature_importances_` and early stopping.
+- Loss functions: squared, absolute, Huber, logistic and multinomial losses, and `CustomLoss`
+  for user-defined regression losses, each with a per-stage line search.
+- Optimisers: Adam, SPSA and a SciPy wrapper (COBYLA, L-BFGS and others).
+- QCNN circuits: angle feature maps and a QCNN ansatz with convolution and pooling blocks, for
+  any number of qubits of at least two, plus `CircuitRegressor` and `QCNNRegressor` weak
+  learners for user-supplied or default circuits.
+- Execution engines behind one interface: an exact built-in NumPy statevector simulator with
+  adjoint gradients, and a primitives engine for any Qiskit `BaseEstimatorV2` with batched
+  parameter-shift gradients, optional pass manager and precision.
+- Circuit-execution budget accounting in hardware-equivalent units, and the
+  `max_circuit_executions` stopping rule.
+- Optional corrective step that re-optimises all stage weights on cached learner outputs at no
+  circuit cost.
+- Random feature subspaces per stage, so few-qubit learners can handle many-feature data.
+- Any scikit-learn regressor as a weak learner.
+- `save_model` and `load_model` (and `model.save`) for fitted models, with backends re-attached
+  on load.

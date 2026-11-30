@@ -346,7 +346,10 @@ def test_expected_failed_checks():
     assert "check_sample_weight_equivalence_on_dense_data" in expected_failed_checks(tree_booster)
     only_n_iter = {"check_non_transformer_estimators_n_iter"}
     assert set(expected_failed_checks(BoostedQCNNRegressor(weak_learner=Ridge()))) == only_n_iter
-    assert set(expected_failed_checks(BoostedQCNNClassifier(weak_learner=_tree()))) == only_n_iter
+    tree_classifier = BoostedQCNNClassifier(weak_learner=_tree())
+    tie_check = "check_sample_weight_equivalence_on_dense_data"
+    assert tie_check in expected_failed_checks(tree_classifier)
+    assert set(expected_failed_checks(BoostedQCNNClassifier(weak_learner=Ridge()))) == only_n_iter
     assert not hasattr(
         BoostedQCNNRegressor(weak_learner=_tree()).fit([[0.0], [1.0]], [0, 1]), "n_iter_"
     )

@@ -906,7 +906,7 @@ class MultinomialLoss(BaseLoss):
         if self.n_classes is None:
             if y_arr.size == 0 or np.any(y_arr < 0):
                 raise ValueError("Cannot infer n_classes from y; pass n_classes=... .")
-            self.set_n_classes(max(int(y_arr.max()) + 1, 2))
+            self.set_n_classes(max(int(np.max(y_arr)) + 1, 2))
         labels = self._labels(y_arr)
         w = _as_weights(sample_weight, labels.size)
         assert self.n_classes is not None
