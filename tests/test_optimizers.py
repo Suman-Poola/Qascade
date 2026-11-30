@@ -1,0 +1,589 @@
+"""Tests for qascade.optimizers."""
+
+from __future__ import annotations
+
+import doctest
+import pickle
+from typing import Any
+
+import numpy as np
+import pytest
+from sklearn.base import clone
+
+from qascade import optimizers
+from qascade.optimizers import (
+    SPSA,
+    Adam,
+    BaseOptimizer,
+    OptimizerResult,
+    ScipyOptimizer,
+    get_optimizer,
+)
+
+TARGET = np.array([1.0, -2.0, 0.5])
+X0_ROSEN = np.array([-1.2, 1.0])
+
+
+def quad(x: np.ndarray) -> float:
+    return float(np.sum((x - TARGET) ** 2))
+
+
+def quad_vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+    return quad(x), 2.0 * (x - TARGET)
+
+
+def rosen(x: np.ndarray) -> float:
+    return float(100.0 * (x[1] - x[0] ** 2) ** 2 + (1.0 - x[0]) ** 2)
+
+
+def rosen_vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+    grad = np.array(
+        [-400.0 * x[0] * (x[1] - x[0] ** 2) - 2.0 * (1.0 - x[0]), 200.0 * (x[1] - x[0] ** 2)]
+    )
+    return rosen(x), grad
+
+
+class Counter:
+    """Independent call counter around an objective."""
+
+    def __init__(self) -> None:
+        self.fun_calls = 0
+        self.vg_calls = 0
+
+    def fun(self, f: Any) -> Any:
+        def wrapped(x: np.ndarray) -> float:
+            self.fun_calls += 1
+            return f(x)
+
+        return wrapped
+
+    def vg(self, f: Any) -> Any:
+        def wrapped(x: np.ndarray) -> tuple[float, np.ndarray]:
+            self.vg_calls += 1
+            return f(x)
+
+        return wrapped
+
+
+def _all_optimizers() -> list[BaseOptimizer]:
+    return [
+        Adam(),
+        SPSA(),
+        ScipyOptimizer("COBYLA"),
+        ScipyOptimizer("L-BFGS-B"),
+    ]
+
+
+# ------------------------------------------------------------------------------------------
+# convergence
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "atol"),
+    [
+        (Adam(learning_rate=0.1, max_iter=300, n_iter_no_change=None), 1e-2),
+        (SPSA(max_iter=300), 5e-2),
+        (ScipyOptimizer("COBYLA", max_iter=500), 1e-3),
+        (ScipyOptimizer("L-BFGS-B"), 1e-6),
+    ],
+)
+def test_convex_quadratic(optimizer: BaseOptimizer, atol: float) -> None:
+    res = optimizer.minimize(quad, np.zeros(3), value_and_gradient=quad_vg, rng=0)
+    assert isinstance(res, OptimizerResult)
+    np.testing.assert_allclose(res.x, TARGET, atol=atol)
+    assert np.isclose(res.fun, quad(res.x), atol=1e-12)
+    assert res.n_iter == len(res.history)
+
+
+@pytest.mark.parametrize(
+    "method", ["COBYLA", "cobyqa", "Nelder-Mead", "powell", "BFGS", "CG", "slsqp", "l-bfgs-b"]
+)
+def test_scipy_methods_on_quadratic(method: str) -> None:
+    res = ScipyOptimizer(method, max_iter=2000).minimize(
+        quad, np.zeros(3), value_and_gradient=quad_vg
+    )
+    np.testing.assert_allclose(res.x, TARGET, atol=1e-3)
+    assert res.converged
+
+
+def test_rosenbrock_adam() -> None:
+    res = Adam(learning_rate=0.05, max_iter=3000, n_iter_no_change=None).minimize(
+        rosen, X0_ROSEN, value_and_gradient=rosen_vg
+    )
+    np.testing.assert_allclose(res.x, [1.0, 1.0], atol=1e-2)
+
+
+def test_rosenbrock_scipy() -> None:
+    res = get_optimizer("lbfgs", max_iter=500).minimize(
+        rosen, X0_ROSEN, value_and_gradient=rosen_vg
+    )
+    np.testing.assert_allclose(res.x, [1.0, 1.0], atol=1e-4)
+    res = get_optimizer("cobyla", max_iter=2000).minimize(rosen, X0_ROSEN)
+    assert res.fun < 0.05
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_rosenbrock_spsa_loose(seed: int) -> None:
+    """SPSA on Rosenbrock with a hand-set gain: a loose check (f falls from 24.2 below 0.5).
+
+    The calibrated default gain targets O(1) curvature (circuit angles) and is too large for
+    Rosenbrock's valley (curvature ~200), so a fixed small gain is used here.
+    """
+    res = SPSA(
+        max_iter=5000, learning_rate=0.02, perturbation=0.01, stability_constant=100
+    ).minimize(rosen, X0_ROSEN, rng=seed)
+    assert res.fun < 0.5
+    assert res.x[0] > 0.2
+
+
+def test_noisy_objective_spsa() -> None:
+    noise = np.random.default_rng(123)
+
+    def noisy(x: np.ndarray) -> float:
+        return quad(x) + float(noise.normal(scale=0.05))
+
+    res = SPSA(max_iter=400).minimize(noisy, np.zeros(3), rng=1)
+    assert np.linalg.norm(res.x - TARGET) < 0.25
+
+
+def test_noisy_objective_adam() -> None:
+    noise = np.random.default_rng(321)
+
+    def noisy_vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+        value, grad = quad_vg(x)
+        return value + float(noise.normal(scale=0.05)), grad + noise.normal(scale=0.3, size=3)
+
+    res = Adam(learning_rate=0.05, max_iter=400, n_iter_no_change=None).minimize(
+        quad, np.zeros(3), value_and_gradient=noisy_vg
+    )
+    assert np.linalg.norm(res.x - TARGET) < 0.25
+
+
+# ------------------------------------------------------------------------------------------
+# determinism and randomness
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("optimizer", _all_optimizers())
+def test_deterministic_given_seed(optimizer: BaseOptimizer) -> None:
+    a = optimizer.minimize(quad, np.zeros(3), value_and_gradient=quad_vg, rng=5)
+    b = optimizer.minimize(
+        quad, np.zeros(3), value_and_gradient=quad_vg, rng=np.random.default_rng(5)
+    )
+    np.testing.assert_array_equal(a.x, b.x)
+    assert a.history == b.history
+    assert a.n_function_evaluations == b.n_function_evaluations
+
+
+def test_spsa_seed_matters_and_global_state_untouched() -> None:
+    # inspecting the legacy global state is the point of this test
+    state = np.random.get_state()  # noqa: NPY002
+    a = SPSA(max_iter=20).minimize(quad, np.zeros(3), rng=1)
+    b = SPSA(max_iter=20).minimize(quad, np.zeros(3), rng=2)
+    c = SPSA(max_iter=20).minimize(quad, np.zeros(3), rng=None)
+    assert not np.array_equal(a.x, b.x)
+    assert c.n_iter == 20
+    after = np.random.get_state()  # noqa: NPY002
+    assert state[0] == after[0]
+    np.testing.assert_array_equal(state[1], after[1])
+    assert state[2:] == after[2:]
+
+
+@pytest.mark.parametrize("rng", ["0", 1.5, True, np.random.RandomState(0)])
+def test_bad_rng(rng: Any) -> None:
+    with pytest.raises(TypeError, match="rng must be"):
+        SPSA().minimize(quad, np.zeros(3), rng=rng)
+
+
+# ------------------------------------------------------------------------------------------
+# evaluation counts
+# ------------------------------------------------------------------------------------------
+
+
+def test_adam_counts_max_iter() -> None:
+    counter = Counter()
+    res = Adam(max_iter=7, n_iter_no_change=None).minimize(
+        counter.fun(quad), np.zeros(3), value_and_gradient=counter.vg(quad_vg)
+    )
+    assert res.n_iter == 7
+    assert res.n_gradient_evaluations == counter.vg_calls == 7
+    # one final evaluation of the last (not yet evaluated) iterate
+    assert res.n_function_evaluations == counter.fun_calls == 1
+    assert not res.converged
+    assert "Maximum" in res.message
+
+
+def test_adam_early_stopping_counts() -> None:
+    counter = Counter()
+    res = Adam(learning_rate=0.1, max_iter=500, n_iter_no_change=3, tol=1e-3).minimize(
+        counter.fun(quad), np.zeros(3), value_and_gradient=counter.vg(quad_vg)
+    )
+    assert res.converged
+    assert res.n_iter < 500
+    assert res.n_gradient_evaluations == counter.vg_calls == res.n_iter
+    assert res.n_function_evaluations == counter.fun_calls == 0
+    assert "did not improve" in res.message
+    assert res.fun == min(res.history)
+
+
+def test_adam_returns_best_iterate() -> None:
+    # very large step: iterates overshoot, the best recorded one is x0
+    x0 = np.array([0.9, -1.9, 0.4])
+    res = Adam(learning_rate=10.0, max_iter=5, n_iter_no_change=None).minimize(
+        quad, x0, value_and_gradient=quad_vg
+    )
+    np.testing.assert_array_equal(res.x, x0)
+    assert res.fun == pytest.approx(quad(x0))
+    assert res.history[0] == res.fun
+
+
+def test_adam_final_evaluation_can_win() -> None:
+    res = Adam(learning_rate=0.1, max_iter=1).minimize(
+        quad, np.zeros(3), value_and_gradient=quad_vg
+    )
+    # the single step improves on x0, so the final iterate is returned
+    assert res.fun < quad(np.zeros(3))
+    assert res.n_function_evaluations == 1
+
+
+def test_spsa_counts_with_calibration() -> None:
+    counter = Counter()
+    res = SPSA(max_iter=10, calibration_steps=4).minimize(counter.fun(quad), np.zeros(3), rng=0)
+    final = res.n_function_evaluations - 2 * 4 - 2 * 10
+    assert final in (1, 2)
+    assert res.n_function_evaluations == counter.fun_calls
+    assert res.n_gradient_evaluations == 0
+    assert not res.converged
+
+
+def test_spsa_counts_without_calibration_and_ignores_gradient() -> None:
+    counter = Counter()
+    res = SPSA(max_iter=10, learning_rate=0.1).minimize(
+        counter.fun(quad), np.zeros(3), value_and_gradient=counter.vg(quad_vg), rng=0
+    )
+    assert counter.vg_calls == 0
+    assert res.n_function_evaluations == counter.fun_calls
+    assert res.n_function_evaluations - 20 in (1, 2)
+
+
+def test_spsa_returns_best_when_diverging() -> None:
+    x0 = np.array([0.9, -1.9, 0.4])
+    counter = Counter()
+    res = SPSA(max_iter=5, learning_rate=50.0, stability_constant=0.0).minimize(
+        counter.fun(quad), x0, rng=0
+    )
+    np.testing.assert_array_equal(res.x, x0)
+    assert res.fun == pytest.approx(quad(x0))
+    assert res.n_function_evaluations == 2 * 5 + 2 == counter.fun_calls
+
+
+def test_spsa_first_step_calibration() -> None:
+    """In one dimension the central difference of a quadratic is exact: first step = first_step."""
+    seen: list[np.ndarray] = []
+
+    def cb(iteration: int, x: np.ndarray, value: float) -> None:
+        seen.append(x)
+
+    def f(x: np.ndarray) -> float:
+        return float((x[0] - 3.0) ** 2)
+
+    SPSA(max_iter=3, first_step=0.25).minimize(f, np.zeros(1), rng=0, callback=cb)
+    assert abs(seen[1][0] - seen[0][0]) == pytest.approx(0.25)
+    assert seen[1][0] > 0  # moved towards the minimum
+
+
+def test_spsa_flat_objective_calibration() -> None:
+    res = SPSA(max_iter=5).minimize(lambda x: 1.0, np.ones(2), rng=0)
+    np.testing.assert_array_equal(res.x, np.ones(2))
+    assert res.fun == 1.0
+    assert res.n_function_evaluations == 2 * 5 + 2 * 5 + 1
+
+
+@pytest.mark.parametrize(("method", "use_vg"), [("L-BFGS-B", True), ("L-BFGS-B", False),
+                                                 ("COBYLA", True), ("SLSQP", True)])  # fmt: skip
+def test_scipy_counts(method: str, use_vg: bool) -> None:
+    counter = Counter()
+    opt = ScipyOptimizer(method, max_iter=200)
+    res = opt.minimize(
+        counter.fun(quad),
+        np.zeros(3),
+        value_and_gradient=counter.vg(quad_vg) if use_vg else None,
+    )
+    assert res.n_function_evaluations == counter.fun_calls
+    assert res.n_gradient_evaluations == counter.vg_calls
+    if opt.accepts_gradient and use_vg:
+        assert counter.fun_calls == 0
+        assert counter.vg_calls > 0
+    else:
+        assert counter.vg_calls == 0
+        assert counter.fun_calls > 0
+    np.testing.assert_allclose(res.x, TARGET, atol=1e-3)
+
+
+def test_scipy_not_converged_at_max_iter() -> None:
+    res = ScipyOptimizer("COBYLA", max_iter=5).minimize(rosen, X0_ROSEN)
+    assert not res.converged
+    assert res.message
+
+
+def test_scipy_options_and_tol() -> None:
+    res = ScipyOptimizer("COBYLA", max_iter=500, tol=1e-8, options={"rhobeg": 0.5}).minimize(
+        quad, np.zeros(3)
+    )
+    np.testing.assert_allclose(res.x, TARGET, atol=1e-5)
+
+
+# ------------------------------------------------------------------------------------------
+# callbacks
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("optimizer", _all_optimizers())
+def test_callback_every_iteration(optimizer: BaseOptimizer) -> None:
+    calls: list[tuple[int, np.ndarray, float]] = []
+
+    def cb(iteration: int, x: np.ndarray, value: float) -> None:
+        calls.append((iteration, x.copy(), value))
+        x[:] = 1e9  # must not affect the optimiser
+
+    res = optimizer.minimize(quad, np.zeros(3), value_and_gradient=quad_vg, rng=0, callback=cb)
+    assert [c[0] for c in calls] == list(range(1, res.n_iter + 1))
+    assert [c[2] for c in calls] == res.history
+    assert res.n_iter > 0
+    for _, x, _ in calls:
+        assert x.shape == (3,)
+    assert np.all(np.abs(res.x) < 1e3)
+
+
+@pytest.mark.parametrize("optimizer", _all_optimizers())
+def test_callback_stops_early(optimizer: BaseOptimizer) -> None:
+    def cb(iteration: int, x: np.ndarray, value: float) -> bool:
+        return iteration >= 3
+
+    res = optimizer.minimize(rosen, X0_ROSEN, value_and_gradient=rosen_vg, rng=0, callback=cb)
+    assert res.n_iter == 3
+    assert len(res.history) == 3
+    assert not res.converged
+    assert "callback" in res.message
+
+
+def test_adam_callback_value_matches_x() -> None:
+    def cb(iteration: int, x: np.ndarray, value: float) -> None:
+        assert value == pytest.approx(quad(x))
+
+    Adam(max_iter=5).minimize(quad, np.zeros(3), value_and_gradient=quad_vg, callback=cb)
+
+
+def test_spsa_stop_at_first_iteration_single_final_eval() -> None:
+    counter = Counter()
+    res = SPSA(max_iter=10, learning_rate=0.1).minimize(
+        counter.fun(quad), np.zeros(3), rng=0, callback=lambda i, x, v: True
+    )
+    # best iterate == last iterate == x0, evaluated once more
+    assert res.n_function_evaluations == 2 + 1 == counter.fun_calls
+    np.testing.assert_array_equal(res.x, np.zeros(3))
+
+
+# ------------------------------------------------------------------------------------------
+# sklearn conventions
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("optimizer", _all_optimizers())
+def test_clone_and_pickle(optimizer: BaseOptimizer) -> None:
+    optimizer.set_params(max_iter=15)
+    cloned = clone(optimizer)
+    assert cloned is not optimizer
+    assert cloned.get_params() == optimizer.get_params()
+    restored = pickle.loads(pickle.dumps(optimizer))
+    assert restored.get_params() == optimizer.get_params()
+    a = optimizer.minimize(quad, np.zeros(3), value_and_gradient=quad_vg, rng=3)
+    b = restored.minimize(quad, np.zeros(3), value_and_gradient=quad_vg, rng=3)
+    np.testing.assert_array_equal(a.x, b.x)
+
+
+def test_get_params_names() -> None:
+    assert set(Adam().get_params()) == {
+        "learning_rate", "max_iter", "beta1", "beta2", "epsilon", "tol", "n_iter_no_change",
+    }  # fmt: skip
+    assert set(ScipyOptimizer().get_params()) == {"method", "max_iter", "tol", "options"}
+    assert "learning_rate" in SPSA().get_params()
+
+
+def test_init_does_not_validate() -> None:
+    opt = Adam(learning_rate=-1.0)  # no error until minimize
+    with pytest.raises(ValueError, match="learning_rate must be positive"):
+        opt.minimize(quad, np.zeros(3), value_and_gradient=quad_vg)
+
+
+def test_requires_and_accepts_gradient() -> None:
+    assert Adam.requires_gradient
+    assert not SPSA.requires_gradient
+    assert not ScipyOptimizer.requires_gradient
+    assert Adam().accepts_gradient
+    assert not SPSA().accepts_gradient
+    assert ScipyOptimizer("l-bfgs-b").accepts_gradient
+    assert not ScipyOptimizer("COBYLA").accepts_gradient
+
+
+# ------------------------------------------------------------------------------------------
+# validation
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "error", "match"),
+    [
+        (Adam(learning_rate=-0.1), ValueError, "learning_rate must be positive"),
+        (Adam(learning_rate=0.0), ValueError, "learning_rate must be positive"),
+        (Adam(learning_rate=float("nan")), ValueError, "finite"),
+        (Adam(learning_rate="0.1"), TypeError, "real number"),
+        (Adam(max_iter=0), ValueError, "max_iter must be at least 1"),
+        (Adam(max_iter=2.5), TypeError, "max_iter must be an integer"),
+        (Adam(beta1=1.0), ValueError, r"beta1 must be in \[0, 1\)"),
+        (Adam(beta2=-0.1), ValueError, "beta2"),
+        (Adam(epsilon=0.0), ValueError, "epsilon"),
+        (Adam(tol=-1.0), ValueError, "tol must be non-negative"),
+        (Adam(n_iter_no_change=0), ValueError, "n_iter_no_change"),
+        (SPSA(max_iter=0), ValueError, "max_iter must be at least 1"),
+        (SPSA(learning_rate=-1.0), ValueError, "learning_rate must be positive"),
+        (SPSA(perturbation=0.0), ValueError, "perturbation must be positive"),
+        (SPSA(alpha=0.0), ValueError, "alpha"),
+        (SPSA(gamma=-1.0), ValueError, "gamma"),
+        (SPSA(stability_constant=-1.0), ValueError, "stability_constant"),
+        (SPSA(first_step=0.0), ValueError, "first_step"),
+        (SPSA(calibration_steps=0), ValueError, "calibration_steps"),
+        (SPSA(max_iter=True), TypeError, "max_iter must be an integer"),
+        (ScipyOptimizer("bogus"), ValueError, "Unsupported method 'bogus'.*COBYLA"),
+        (ScipyOptimizer("TNC"), ValueError, "Unsupported method"),
+        (ScipyOptimizer(3), TypeError, "method must be a string"),
+        (ScipyOptimizer(max_iter=0), ValueError, "max_iter must be at least 1"),
+        (ScipyOptimizer(tol=0.0), ValueError, "tol must be positive"),
+        (ScipyOptimizer(options=[1]), TypeError, "options must be a dict"),
+        (ScipyOptimizer(options={"maxiter": 3}), ValueError, "set max_iter instead"),
+    ],
+)
+def test_invalid_parameters(optimizer: BaseOptimizer, error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        optimizer.minimize(quad, np.zeros(3), value_and_gradient=quad_vg)
+
+
+def test_adam_requires_gradient_message() -> None:
+    with pytest.raises(ValueError, match=r"optimizer='spsa'.*optimizer='cobyla'"):
+        Adam().minimize(quad, np.zeros(3))
+
+
+def test_counted_objective_without_gradient() -> None:
+    obj = optimizers._CountedObjective(quad, None, 3)
+    assert not obj.has_gradient
+    with pytest.raises(ValueError, match="value_and_gradient was not given"):
+        obj.value_and_gradient(np.zeros(3))
+
+
+@pytest.mark.parametrize("optimizer", _all_optimizers())
+def test_empty_x0(optimizer: BaseOptimizer) -> None:
+    counter = Counter()
+    res = optimizer.minimize(
+        counter.fun(lambda x: 4.0), [], value_and_gradient=counter.vg(lambda x: (4.0, x))
+    )
+    assert res.x.shape == (0,)
+    assert res.fun == 4.0
+    assert res.n_iter == 0
+    assert res.n_function_evaluations == counter.fun_calls == 1
+    assert res.n_gradient_evaluations == counter.vg_calls == 0
+    assert res.converged
+    assert res.history == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"x0": np.zeros((2, 2))}, ValueError, "one-dimensional"),
+        ({"x0": [np.nan, 0.0, 0.0]}, ValueError, "non-finite"),
+        ({"fun": 3}, TypeError, "fun must be callable"),
+        ({"value_and_gradient": 3}, TypeError, "value_and_gradient must be callable"),
+        ({"callback": 3}, TypeError, "callback must be callable"),
+    ],
+)
+def test_bad_minimize_arguments(kwargs: dict[str, Any], error: type, match: str) -> None:
+    args: dict[str, Any] = {"fun": quad, "x0": np.zeros(3), "value_and_gradient": quad_vg}
+    args.update(kwargs)
+    fun, x0 = args.pop("fun"), args.pop("x0")
+    with pytest.raises(error, match=match):
+        Adam().minimize(fun, x0, **args)
+
+
+@pytest.mark.parametrize(
+    ("vg", "error", "match"),
+    [
+        (lambda x: (np.inf, x), ValueError, "non-finite value"),
+        (lambda x: (1.0, np.zeros(2)), ValueError, r"gradient of shape \(2,\)"),
+        (lambda x: (1.0, np.full(3, np.nan)), ValueError, "non-finite gradient"),
+        (lambda x: 1.0, TypeError, r"tuple \(value, gradient\)"),
+        (lambda x: (1.0, x, x), TypeError, r"tuple \(value, gradient\)"),
+        (lambda x: (np.ones(2), x), ValueError, "must return a scalar"),
+    ],
+)
+def test_bad_gradient_outputs(vg: Any, error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        Adam().minimize(quad, np.zeros(3), value_and_gradient=vg)
+
+
+def test_non_finite_function_value() -> None:
+    with pytest.raises(ValueError, match="non-finite value"):
+        SPSA(max_iter=3).minimize(lambda x: float("nan"), np.zeros(2), rng=0)
+
+
+def test_scalar_array_value_accepted() -> None:
+    res = SPSA(max_iter=3).minimize(lambda x: np.array([quad(x)]), np.zeros(3), rng=0)
+    assert isinstance(res.fun, float)
+
+
+# ------------------------------------------------------------------------------------------
+# get_optimizer
+# ------------------------------------------------------------------------------------------
+
+
+def test_get_optimizer_names() -> None:
+    assert isinstance(get_optimizer("adam"), Adam)
+    assert isinstance(get_optimizer(" SPSA "), SPSA)
+    cobyla = get_optimizer("COBYLA")
+    assert isinstance(cobyla, ScipyOptimizer)
+    assert cobyla.method == "COBYLA"
+    assert get_optimizer("LBFGS").method == "L-BFGS-B"
+
+
+def test_get_optimizer_instance_is_cloned() -> None:
+    original = SPSA(max_iter=5)
+    built = get_optimizer(original, max_iter=9, learning_rate=0.2)
+    assert built is not original
+    assert original.max_iter == 5
+    assert original.learning_rate is None
+    assert built.max_iter == 9
+    assert built.learning_rate == 0.2
+
+
+def test_get_optimizer_none_overrides_ignored() -> None:
+    built = get_optimizer(SPSA(learning_rate=0.4), learning_rate=None, beta1=None)
+    assert built.learning_rate == 0.4
+    cobyla = get_optimizer("cobyla", max_iter=30, learning_rate=None)
+    assert cobyla.max_iter == 30
+
+
+def test_get_optimizer_errors() -> None:
+    with pytest.raises(TypeError, match=r"ScipyOptimizer has no parameter 'learning_rate'.*"
+                                        r"\['max_iter', 'method', 'options', 'tol'\]"):  # fmt: skip
+        get_optimizer("cobyla", learning_rate=0.1)
+    with pytest.raises(ValueError, match=r"Unknown optimizer 'sgd'.*'adam'"):
+        get_optimizer("sgd")
+    with pytest.raises(TypeError, match="name or a BaseOptimizer"):
+        get_optimizer(3)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="learning_rate must be positive"):
+        get_optimizer("adam", learning_rate=-1)
+
+
+def test_docstring_examples() -> None:
+    result = doctest.testmod(optimizers, raise_on_error=False)
+    assert result.attempted > 0
+    assert result.failed == 0

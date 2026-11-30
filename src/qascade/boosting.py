@@ -1,0 +1,1350 @@
+# mypy: allow-subclassing-any
+"""Gradient-boosted ensembles of small regressors, by default quantum convolutional networks.
+
+:class:`BoostedQCNNRegressor` and :class:`BoostedQCNNClassifier` implement Friedman-style
+functional gradient boosting::
+
+    F_0(x)  = argmin_c sum_i w_i L(y_i, c)
+    r_i     = -dL(y_i, F)/dF at F = F_{m-1}(x_i)                    (pseudo-residuals)
+    h_m     = weak learner fitted to (x_i, r_i) on a row and feature subsample
+    gamma_m = argmin_g sum_i w_i L(y_i, F_{m-1}(x_i) + g h_m(x_i))  (line search)
+    F_m(x)  = F_{m-1}(x) + learning_rate * gamma_m * h_m(x)
+
+The weak learner is any scikit-learn regressor. With ``weak_learner=None`` a
+``qascade.learners.QCNNRegressor`` is built from the convenience parameters (``n_qubits`` to
+``precision``); a classical regressor such as ``DecisionTreeRegressor(max_depth=2)`` gives a
+like-for-like classical control under identical boosting logic.
+
+The first line of this module tells mypy that subclassing scikit-learn classes is fine:
+scikit-learn ships no type information, so its base classes are ``Any`` to the type checker.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import time
+from collections.abc import Callable, Iterator, Sequence
+from functools import reduce
+from numbers import Integral, Real
+from operator import add
+from typing import Any, ClassVar, TypeVar, cast
+
+import numpy as np
+from joblib import Parallel, delayed
+from numpy.typing import ArrayLike, NDArray
+from scipy.optimize import minimize
+from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin, _fit_context, clone
+from sklearn.model_selection import train_test_split
+from sklearn.utils._param_validation import HasMethods, Interval, RealNotInt, StrOptions
+from sklearn.utils.multiclass import check_classification_targets
+from sklearn.utils.validation import (
+    _check_sample_weight,
+    check_is_fitted,
+    has_fit_parameter,
+    validate_data,
+)
+
+from qascade.losses import BaseLoss, SquaredError, get_loss
+
+__all__ = ["BoostedQCNNClassifier", "BoostedQCNNRegressor", "expected_failed_checks"]
+
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.intp]
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+#: Spawn-key prefixes of the per-fit seed sequence (see ``_BaseBoostedQCNN`` Notes).
+_STAGE_KEY = 0
+_SPLIT_KEY = 1
+_MAX_SEED = 2**31 - 1
+
+
+def _fit_context_typed(func: _F) -> _F:
+    """Typed wrapper of scikit-learn's (untyped) ``_fit_context`` decorator."""
+    return cast(_F, _fit_context(prefer_skip_nested_validation=False)(func))
+
+
+def expected_failed_checks(estimator: Any) -> dict[str, str]:
+    """Scikit-learn estimator checks that the boosted estimators are known not to pass.
+
+    Use it with :func:`sklearn.utils.estimator_checks.parametrize_with_checks` or
+    :func:`sklearn.utils.estimator_checks.check_estimator`::
+
+        parametrize_with_checks(
+            [BoostedQCNNRegressor(weak_learner=DecisionTreeRegressor(max_depth=3))],
+            expected_failed_checks=expected_failed_checks,
+        )
+
+    Parameters
+    ----------
+    estimator : estimator instance
+        A :class:`BoostedQCNNRegressor` or :class:`BoostedQCNNClassifier`.
+
+    Returns
+    -------
+    dict
+        Maps check names to the reason the check fails. Empty when every check passes.
+
+    Examples
+    --------
+    >>> from qascade.boosting import BoostedQCNNRegressor, expected_failed_checks
+    >>> isinstance(expected_failed_checks(BoostedQCNNRegressor()), dict)
+    True
+    """
+    return {}
+
+
+def _accumulate(
+    init: FloatArray, outputs: Sequence[FloatArray], weights: ArrayLike, n_samples: int
+) -> FloatArray:
+    """``init + sum_j outputs[j] * weights[j]``, summed in stage order.
+
+    Every raw prediction in this module (during fit, in ``predict`` and in the staged
+    methods) goes through this function or through the same sequence of in-place additions,
+    so the floating-point results agree bit for bit.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    raw = np.tile(init, (n_samples, 1))
+    for j, out in enumerate(outputs):
+        raw += out * w[j]
+    return raw
+
+
+def _validated_prediction(learner: Any, X: FloatArray) -> FloatArray:
+    pred = np.asarray(learner.predict(X), dtype=np.float64)
+    if pred.ndim == 2 and pred.shape[1] == 1:
+        pred = pred[:, 0]
+    if pred.shape != (X.shape[0],):
+        raise ValueError(
+            f"The weak learner {type(learner).__name__} returned predictions of shape "
+            f"{pred.shape} for {X.shape[0]} samples; a single-output regressor is required."
+        )
+    if not np.all(np.isfinite(pred)):
+        raise ValueError(
+            f"The weak learner {type(learner).__name__} returned NaN or infinite predictions."
+        )
+    return pred
+
+
+def _executions(learner: Any) -> int:
+    usage = getattr(learner, "usage_", None)
+    return 0 if usage is None else int(usage.circuit_executions)
+
+
+_COMMON_CONSTRAINTS: dict[str, Any] = {
+    "n_estimators": [Interval(Integral, 1, None, closed="left")],
+    "learning_rate": [Interval(Real, 0.0, None, closed="neither")],
+    "subsample": [Interval(Real, 0.0, 1.0, closed="right")],
+    "max_features": [
+        None,
+        Interval(Integral, 1, None, closed="left"),
+        Interval(RealNotInt, 0.0, 1.0, closed="right"),
+        StrOptions({"sqrt"}),
+    ],
+    "weak_learner": [None, HasMethods(["fit", "predict"])],
+    "n_qubits": [Interval(Integral, 1, None, closed="left")],
+    "depth": [None, Interval(Integral, 1, None, closed="left")],
+    "conv_reps": [Interval(Integral, 0, None, closed="left")],
+    "share_weights": ["boolean"],
+    "feature_map": "no_validation",
+    "ansatz": "no_validation",
+    "optimizer": "no_validation",
+    "max_iter": [Interval(Integral, 0, None, closed="left")],
+    "estimator": "no_validation",
+    "pass_manager": "no_validation",
+    "precision": [None, Interval(Real, 0.0, None, closed="left")],
+    "line_search": ["boolean"],
+    "corrective": ["boolean"],
+    "corrective_l2": [Interval(Real, 0.0, None, closed="left")],
+    "validation_fraction": [Interval(Real, 0.0, 1.0, closed="neither")],
+    "n_iter_no_change": [None, Interval(Integral, 1, None, closed="left")],
+    "tol": [Interval(Real, 0.0, None, closed="left")],
+    "max_circuit_executions": [None, Interval(Integral, 0, None, closed="left")],
+    "warm_start": ["boolean"],
+    "n_jobs": [None, Integral],
+    "random_state": ["random_state"],
+    "verbose": ["verbose"],
+}
+
+
+class _BaseBoostedQCNN(BaseEstimator):
+    """Shared implementation of the boosted regressor and classifier (private).
+
+    Notes
+    -----
+    Seeding. At the first ``fit`` (and every ``fit`` without ``warm_start``) one integer
+    *entropy* is fixed: ``random_state`` itself if it is an int, one draw from it if it is a
+    ``RandomState``, fresh OS entropy if it is ``None``. Stage ``m`` then uses its own generator
+    ``default_rng(SeedSequence(entropy, spawn_key=(0, m)))`` for, in this order, the row
+    subsample, the feature subset of each output column and the ``random_state`` of each
+    learner of the stage; the validation split uses ``spawn_key=(1,)``. A stage's randomness
+    therefore depends only on its index, which makes ``warm_start`` continuation identical to a
+    single longer fit and makes results independent of ``n_jobs``.
+    """
+
+    _classification: bool = False
+
+    # Fitted attributes, declared for the type checker only (no class-level values, so
+    # ``hasattr`` and ``check_is_fitted`` behave as usual).
+    loss_: BaseLoss
+    n_estimators_: int
+    estimators_: list[list[Any]]
+    estimator_features_: list[list[IntArray]]
+    estimator_weights_: FloatArray
+    estimator_weights_history_: list[FloatArray] | None
+    init_raw_prediction_: FloatArray
+    train_score_: FloatArray
+    validation_score_: FloatArray | None
+    oob_improvement_: FloatArray | None
+    usage_: Any
+    n_circuit_executions_: int
+    n_features_in_: int
+    classes_: NDArray[Any]
+    _seed_entropy: int
+    _stage_reductions: FloatArray
+    _parameter_constraints: ClassVar[dict[str, Any]] = {
+        **_COMMON_CONSTRAINTS,
+        "loss": [StrOptions({"squared_error", "absolute_error", "huber"}), BaseLoss],
+    }
+
+    def __init__(
+        self,
+        *,
+        loss: str | BaseLoss = "squared_error",
+        n_estimators: int = 20,
+        learning_rate: float = 0.3,
+        subsample: float = 1.0,
+        max_features: int | float | str | None = None,
+        weak_learner: Any = None,
+        n_qubits: int = 4,
+        depth: int | None = None,
+        conv_reps: int = 1,
+        share_weights: bool = True,
+        feature_map: Any = "angle",
+        ansatz: Any = "qcnn",
+        optimizer: Any = "adam",
+        max_iter: int = 50,
+        estimator: Any = None,
+        pass_manager: Any = None,
+        precision: float | None = None,
+        line_search: bool = True,
+        corrective: bool = False,
+        corrective_l2: float = 1e-6,
+        validation_fraction: float = 0.1,
+        n_iter_no_change: int | None = None,
+        tol: float = 1e-4,
+        max_circuit_executions: int | None = None,
+        warm_start: bool = False,
+        n_jobs: int | None = None,
+        random_state: Any = None,
+        verbose: int = 0,
+    ) -> None:
+        self.loss = loss
+        self.n_estimators = n_estimators
+        self.learning_rate = learning_rate
+        self.subsample = subsample
+        self.max_features = max_features
+        self.weak_learner = weak_learner
+        self.n_qubits = n_qubits
+        self.depth = depth
+        self.conv_reps = conv_reps
+        self.share_weights = share_weights
+        self.feature_map = feature_map
+        self.ansatz = ansatz
+        self.optimizer = optimizer
+        self.max_iter = max_iter
+        self.estimator = estimator
+        self.pass_manager = pass_manager
+        self.precision = precision
+        self.line_search = line_search
+        self.corrective = corrective
+        self.corrective_l2 = corrective_l2
+        self.validation_fraction = validation_fraction
+        self.n_iter_no_change = n_iter_no_change
+        self.tol = tol
+        self.max_circuit_executions = max_circuit_executions
+        self.warm_start = warm_start
+        self.n_jobs = n_jobs
+        self.random_state = random_state
+        self.verbose = verbose
+
+    # ------------------------------------------------------------------ tags
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.input_tags.sparse = False
+        tags.input_tags.allow_nan = False
+        tags.target_tags.multi_output = False
+        tags.target_tags.single_output = True
+        return tags
+
+    # ------------------------------------------------------------------ hooks
+
+    def _encode_targets(self, y: NDArray[Any], sample_weight: FloatArray, warm: bool) -> FloatArray:
+        """Validate ``y`` and return it as floats (class indices for classifiers)."""
+        return np.asarray(y, dtype=np.float64)
+
+    def _make_loss(self) -> BaseLoss:
+        return get_loss(self.loss, classification=False)
+
+    # ------------------------------------------------------------------ learners
+
+    def _make_default_learner(self) -> Any:
+        """Build the default ``qascade.learners.QCNNRegressor`` (imported lazily)."""
+        try:
+            module = importlib.import_module("qascade.learners")
+            qcnn_regressor = module.QCNNRegressor
+        except (ImportError, AttributeError) as exc:
+            raise ImportError(
+                "weak_learner=None uses qascade.learners.QCNNRegressor, which could not be "
+                f"imported ({exc}). Pass any scikit-learn regressor instead, for example "
+                "weak_learner=DecisionTreeRegressor(max_depth=2)."
+            ) from exc
+        return qcnn_regressor(
+            n_qubits=self.n_qubits,
+            depth=self.depth,
+            conv_reps=self.conv_reps,
+            share_weights=self.share_weights,
+            feature_map=self.feature_map,
+            ansatz=self.ansatz,
+            optimizer=self.optimizer,
+            max_iter=self.max_iter,
+            estimator=self.estimator,
+            pass_manager=self.pass_manager,
+            precision=self.precision,
+        )
+
+    def _resolve_max_features(self, learner: Any, n_features: int) -> int:
+        """Return the number of features each learner sees (see ``max_features``)."""
+        capacity = getattr(learner, "feature_capacity", None)
+        cap = n_features if capacity is None else max(1, min(int(capacity), n_features))
+        mf: Any = self.max_features
+        if mf is None:
+            return cap
+        if mf == "sqrt":
+            return min(max(1, int(np.sqrt(n_features))), cap)
+        if isinstance(mf, Integral):
+            n_max = int(mf)
+            if n_max > n_features:
+                raise ValueError(
+                    f"max_features={mf} is larger than the number of features ({n_features})."
+                )
+            if n_max > cap:
+                raise ValueError(
+                    f"max_features={mf} exceeds the weak learner's feature_capacity "
+                    f"({capacity}); use max_features<={cap} or a learner with more qubits."
+                )
+            return n_max
+        return min(max(1, int(float(mf) * n_features)), cap)
+
+    def _parallel(self, func: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
+        if self.n_jobs in (None, 1) or len(items) <= 1:
+            return [func(item) for item in items]
+        return list(
+            Parallel(n_jobs=self.n_jobs, backend="threading")(delayed(func)(i) for i in items)
+        )
+
+    def _stage_outputs(self, X: FloatArray) -> list[FloatArray]:
+        """Evaluate every fitted learner on ``X``: one ``(n_samples, K)`` array per stage."""
+        n_stages = len(self.estimators_)
+        k_out = self.loss_.n_outputs
+        if X.shape[0] == 0:
+            return [np.zeros((0, k_out)) for _ in range(n_stages)]
+        pairs = [(j, k) for j in range(n_stages) for k in range(k_out)]
+
+        def predict_one(pair: tuple[int, int]) -> FloatArray:
+            j, k = pair
+            return _validated_prediction(
+                self.estimators_[j][k], X[:, self.estimator_features_[j][k]]
+            )
+
+        preds = self._parallel(predict_one, pairs)
+        return [np.column_stack(preds[j * k_out : (j + 1) * k_out]) for j in range(n_stages)]
+
+    def _draw_entropy(self) -> int:
+        rs = self.random_state
+        if rs is None:
+            return int(cast(int, np.random.SeedSequence().entropy))
+        if isinstance(rs, Integral):
+            return int(rs)
+        return int(rs.randint(_MAX_SEED))
+
+    def _stage_rng(self, stage: int) -> np.random.Generator:
+        return np.random.default_rng(
+            np.random.SeedSequence(self._seed_entropy, spawn_key=(_STAGE_KEY, stage))
+        )
+
+    def _split(self, n_samples: int, y: FloatArray) -> tuple[IntArray, IntArray]:
+        if self.n_iter_no_change is None:
+            return np.arange(n_samples), np.zeros(0, dtype=np.intp)
+        seed_seq = np.random.SeedSequence(self._seed_entropy, spawn_key=(_SPLIT_KEY,))
+        seed = int(np.random.default_rng(seed_seq).integers(_MAX_SEED))
+        train, val = train_test_split(
+            np.arange(n_samples),
+            test_size=self.validation_fraction,
+            random_state=seed,
+            stratify=y if self._classification else None,
+        )
+        return np.sort(train), np.sort(val)
+
+    def _total_executions(self, estimators: Sequence[Sequence[Any]]) -> int:
+        return sum(_executions(est) for stage in estimators for est in stage)
+
+    # ------------------------------------------------------------------ fit
+
+    @_fit_context_typed
+    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Any:
+        """Fit the boosted ensemble.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Training inputs.
+        y : array-like of shape (n_samples,)
+            Targets (regression) or class labels (classification).
+        sample_weight : array-like of shape (n_samples,), default=None
+            Non-negative sample weights; ``None`` gives unit weights. They enter the initial
+            prediction, the losses, the line search and (when the weak learner's ``fit``
+            accepts it) every weak-learner fit.
+
+        Returns
+        -------
+        self : object
+            The fitted estimator.
+        """
+        warm = bool(self.warm_start) and hasattr(self, "estimators_")
+        X_arr, y_arr = validate_data(
+            self,
+            X,
+            y,
+            reset=not warm,
+            dtype=np.float64,
+            y_numeric=not self._classification,
+        )
+        sw = _check_sample_weight(sample_weight, X_arr, dtype=np.float64, ensure_non_negative=True)
+        y_enc = self._encode_targets(y_arr, sw, warm)
+
+        if warm:
+            if self.n_estimators < self.n_estimators_:
+                raise ValueError(
+                    f"n_estimators={self.n_estimators} must be at least the number of fitted "
+                    f"stages ({self.n_estimators_}) when warm_start=True. Set "
+                    "warm_start=False to fit a smaller model from scratch."
+                )
+            loss = self.loss_
+        else:
+            loss = self._make_loss()
+            self._seed_entropy = self._draw_entropy()
+
+        train_idx, val_idx = self._split(X_arr.shape[0], y_enc)
+        X_tr, y_tr, sw_tr = X_arr[train_idx], y_enc[train_idx], sw[train_idx]
+        X_va, y_va, sw_va = X_arr[val_idx], y_enc[val_idx], sw[val_idx]
+        early = self.n_iter_no_change is not None
+        if not sw_tr.sum() > 0 or (early and not sw_va.sum() > 0):
+            raise ValueError(
+                "The training or validation part of the data has zero total sample weight; "
+                "use larger sample weights, more data or a different validation_fraction."
+            )
+
+        template = self._make_default_learner() if self.weak_learner is None else self.weak_learner
+        supports_sw = has_fit_parameter(template, "sample_weight")
+        if not supports_sw and not np.all(sw_tr == sw_tr[0]):
+            raise ValueError(
+                f"The weak learner {type(template).__name__} does not accept sample_weight in "
+                "fit, but non-uniform sample weights were given. Use a weak learner whose fit "
+                "supports sample_weight, or fit without sample weights."
+            )
+        has_rs = "random_state" in template.get_params(deep=False)
+        n_features = X_arr.shape[1]
+        n_sub = self._resolve_max_features(template, n_features)
+
+        if not warm:
+            self.loss_ = loss
+            self.init_raw_prediction_ = np.asarray(
+                loss.init_raw_prediction(y_tr, sw_tr), dtype=np.float64
+            )
+            self.estimators_ = []
+            self.estimator_features_ = []
+            self.estimator_weights_ = np.zeros((0, loss.n_outputs))
+            self.estimator_weights_history_ = None
+            self.train_score_ = np.zeros(0)
+            self.oob_improvement_ = None
+            self._stage_reductions = np.zeros(0)
+        self._fit_stages(
+            loss, template, supports_sw, has_rs, n_sub, X_tr, y_tr, sw_tr, X_va, y_va, sw_va
+        )
+        return self
+
+    def _fit_stages(
+        self,
+        loss: BaseLoss,
+        template: Any,
+        pass_sw: bool,
+        has_rs: bool,
+        n_sub: int,
+        X_tr: FloatArray,
+        y_tr: FloatArray,
+        sw_tr: FloatArray,
+        X_va: FloatArray,
+        y_va: FloatArray,
+        sw_va: FloatArray,
+    ) -> None:
+        early = self.n_iter_no_change is not None
+        k_out = loss.n_outputs
+        n_tr, n_va = X_tr.shape[0], X_va.shape[0]
+        n_features = X_tr.shape[1]
+        init = self.init_raw_prediction_
+        all_rows = np.arange(n_tr)
+        all_features = np.arange(n_features)
+
+        # State carried over from a previous fit (warm start) or empty.
+        estimators: list[list[Any]] = list(self.estimators_)
+        features: list[list[IntArray]] = list(self.estimator_features_)
+        weights: list[FloatArray] = [row.copy() for row in self.estimator_weights_]
+        history: list[FloatArray] | None = (
+            None
+            if self.estimator_weights_history_ is None
+            else list(self.estimator_weights_history_)
+        )
+        if self.corrective and history is None:
+            history = [np.array(weights[: m + 1]) for m in range(len(weights))]
+        n_old = len(estimators)
+        train_scores: list[float] = [float(v) for v in self.train_score_]
+        old_oob = self.oob_improvement_
+        oob: list[float] = [float(v) for v in old_oob] if old_oob is not None else [np.nan] * n_old
+        reductions: list[float] = [float(v) for v in self._stage_reductions]
+        outputs_tr = self._stage_outputs(X_tr) if n_old else []
+        outputs_va = self._stage_outputs(X_va) if (n_old and early) else []
+        raw_tr = _accumulate(init, outputs_tr, np.array(weights).reshape(-1, k_out), n_tr)
+        raw_va = _accumulate(init, outputs_va, np.array(weights).reshape(-1, k_out), n_va)
+
+        val_scores: list[float] = []
+        best_val = np.inf
+        if early:
+            for m in range(n_old):
+                w_m = history[m] if history is not None else np.array(weights[: m + 1])
+                raw_m = _accumulate(init, outputs_va[: m + 1], w_m, n_va)
+                val_scores.append(loss.loss(y_va, raw_m, sw_va))
+            best_val = min([loss.loss(y_va, np.tile(init, (n_va, 1)), sw_va), *val_scores])
+        no_improvement = 0
+        start = time.perf_counter()
+        if self.verbose > 0:
+            print(f"{type(self).__name__}: fitting stages {n_old + 1}..{self.n_estimators}")
+
+        for m in range(n_old, self.n_estimators):
+            spent = self._total_executions(estimators)
+            if self.max_circuit_executions is not None and spent >= self.max_circuit_executions:
+                if self.verbose > 0:
+                    print(
+                        f"Stopping before stage {m + 1}: {spent} circuit executions used, "
+                        f"budget {self.max_circuit_executions}."
+                    )
+                break
+            rng = self._stage_rng(m)
+            if self.subsample < 1.0:
+                n_in = max(1, int(self.subsample * n_tr))
+                rows = np.sort(rng.choice(n_tr, n_in, replace=False))
+            else:
+                rows = all_rows
+            feats = [
+                all_features
+                if n_sub == n_features
+                else np.sort(rng.choice(n_features, n_sub, replace=False))
+                for _ in range(k_out)
+            ]
+            seeds = [int(rng.integers(_MAX_SEED)) for _ in range(k_out)]
+
+            neg_grad = loss.negative_gradient(y_tr, raw_tr, sw_tr)
+            # Learners are trained on the in-bag rows with positive weight only: a zero-weight
+            # row cannot change a weighted fit, and for circuit learners it would cost
+            # circuit executions for nothing.
+            fit_rows = rows[sw_tr[rows] > 0]
+
+            def fit_one(
+                k: int,
+                rows: IntArray = fit_rows,
+                feats: list[IntArray] = feats,
+                seeds: list[int] = seeds,
+                neg_grad: FloatArray = neg_grad,
+            ) -> tuple[Any, FloatArray, FloatArray]:
+                learner = clone(template)
+                if has_rs:
+                    learner.set_params(random_state=seeds[k])
+                fit_params = {"sample_weight": sw_tr[rows]} if pass_sw else {}
+                learner.fit(X_tr[np.ix_(rows, feats[k])], neg_grad[rows, k], **fit_params)
+                h_tr = _validated_prediction(learner, X_tr[:, feats[k]])
+                h_va = _validated_prediction(learner, X_va[:, feats[k]]) if n_va else np.zeros(0)
+                return learner, h_tr, h_va
+
+            fitted = self._parallel(fit_one, list(range(k_out)))
+            h_tr = np.column_stack([f[1] for f in fitted])
+            h_va = np.column_stack([f[2] for f in fitted]) if n_va else np.zeros((0, k_out))
+
+            if self.line_search:
+                gamma = loss.line_search(y_tr[rows], raw_tr[rows], h_tr[rows], sw_tr[rows])
+            else:
+                gamma = np.ones(k_out)
+            w_new = self.learning_rate * np.asarray(gamma, dtype=np.float64)
+
+            loss_before = loss.loss(y_tr, raw_tr, sw_tr)
+            oob_mask = np.ones(n_tr, dtype=bool)
+            oob_mask[rows] = False
+            oob_ok = self.subsample < 1.0 and bool(sw_tr[oob_mask].sum() > 0)
+            oob_before = (
+                loss.loss(y_tr[oob_mask], raw_tr[oob_mask], sw_tr[oob_mask]) if oob_ok else np.nan
+            )
+
+            raw_tr += h_tr * w_new
+            reductions.append(loss_before - loss.loss(y_tr, raw_tr, sw_tr))
+            estimators.append([f[0] for f in fitted])
+            features.append(feats)
+            weights.append(w_new)
+            outputs_tr.append(h_tr)
+            if early:
+                outputs_va.append(h_va)
+                raw_va += h_va * w_new
+            if self.corrective:
+                weights = self._corrective_weights(loss, y_tr, sw_tr, init, outputs_tr, weights)
+                raw_tr = _accumulate(init, outputs_tr, weights, n_tr)
+                raw_va = _accumulate(init, outputs_va, weights, n_va)
+            if history is not None:
+                history.append(np.array(weights))
+
+            if self.subsample < 1.0:
+                train_scores.append(loss.loss(y_tr[rows], raw_tr[rows], sw_tr[rows]))
+            else:
+                train_scores.append(loss.loss(y_tr, raw_tr, sw_tr))
+            oob_after = (
+                loss.loss(y_tr[oob_mask], raw_tr[oob_mask], sw_tr[oob_mask]) if oob_ok else np.nan
+            )
+            oob.append(oob_before - oob_after)
+
+            stop = False
+            message = ""
+            if early:
+                val = loss.loss(y_va, raw_va, sw_va)
+                val_scores.append(val)
+                message = f"  val loss {val:.6g}"
+                if val < best_val - self.tol:
+                    no_improvement = 0
+                else:
+                    no_improvement += 1
+                best_val = min(best_val, val)
+                stop = no_improvement >= cast(int, self.n_iter_no_change)
+            if self.verbose > 0:
+                if oob_ok:
+                    message += f"  oob improvement {oob[-1]:.4g}"
+                print(
+                    f"stage {m + 1:4d}  train loss {train_scores[-1]:.6g}{message}  "
+                    f"circuit executions {self._total_executions(estimators)}  "
+                    f"time {time.perf_counter() - start:.2f}s"
+                )
+            if stop:
+                if self.verbose > 0:
+                    print(f"Early stopping: no improvement for {self.n_iter_no_change} stages.")
+                break
+
+        n_keep = len(estimators)
+        if early and val_scores:
+            n_keep = int(np.argmin(val_scores)) + 1
+            if history is not None:
+                weights = list(history[n_keep - 1])
+        self.estimators_ = estimators[:n_keep]
+        self.estimator_features_ = features[:n_keep]
+        self.estimator_weights_ = np.array(weights[:n_keep], dtype=np.float64).reshape(-1, k_out)
+        self.estimator_weights_history_ = None if history is None else history[:n_keep]
+        self.n_estimators_ = n_keep
+        self.train_score_ = np.array(train_scores[:n_keep], dtype=np.float64)
+        self.validation_score_ = np.array(val_scores[:n_keep]) if early else None
+        self.oob_improvement_ = (
+            np.array(oob[:n_keep], dtype=np.float64) if self.subsample < 1.0 else None
+        )
+        self._stage_reductions = np.array(reductions[:n_keep], dtype=np.float64)
+        self.n_circuit_executions_ = self._total_executions(self.estimators_)
+        usages = [
+            est.usage_
+            for stage in self.estimators_
+            for est in stage
+            if getattr(est, "usage_", None) is not None
+        ]
+        self.usage_ = reduce(add, usages[1:], copy.deepcopy(usages[0])) if usages else None
+
+    def _corrective_objective(
+        self,
+        w_flat: FloatArray,
+        loss: BaseLoss,
+        y: FloatArray,
+        sw: FloatArray,
+        init: FloatArray,
+        stacked: FloatArray,
+    ) -> tuple[float, FloatArray]:
+        """Regularised training loss of the stage weights and its gradient."""
+        n_stages, _, k_out = stacked.shape
+        w = w_flat.reshape(n_stages, k_out)
+        raw = init + np.einsum("jik,jk->ik", stacked, w)
+        value = loss.loss(y, raw, sw) + self.corrective_l2 * float(np.sum(w * w))
+        g = loss.gradient(y, raw) * (sw / sw.sum())[:, None]
+        grad = np.einsum("ik,jik->jk", g, stacked) + 2.0 * self.corrective_l2 * w
+        return value, np.asarray(grad, dtype=np.float64).ravel()
+
+    def _corrective_weights(
+        self,
+        loss: BaseLoss,
+        y: FloatArray,
+        sw: FloatArray,
+        init: FloatArray,
+        outputs: Sequence[FloatArray],
+        weights: Sequence[FloatArray],
+    ) -> list[FloatArray]:
+        """Jointly re-optimise all stage weights on the cached learner outputs.
+
+        Minimises ``loss(y, init + sum_j outputs[j] * w[j]) + corrective_l2 * ||w||^2``:
+        exactly by regularised least squares for :class:`~qascade.losses.SquaredError`,
+        otherwise by L-BFGS-B started from the current weights. The result is kept only if its
+        objective is not larger than that of the starting weights.
+        """
+        stacked = np.stack(outputs)
+        w0 = np.array(weights, dtype=np.float64)
+        n_stages, _, k_out = stacked.shape
+        f0 = self._corrective_objective(w0.ravel(), loss, y, sw, init, stacked)[0]
+        if isinstance(loss, SquaredError):
+            root_w = np.sqrt(sw / sw.sum())
+            design = np.vstack(
+                [
+                    stacked[:, :, 0].T * root_w[:, None],
+                    np.sqrt(2.0 * self.corrective_l2) * np.eye(n_stages),
+                ]
+            )
+            target = np.concatenate([(y - init[0]) * root_w, np.zeros(n_stages)])
+            candidate = np.linalg.lstsq(design, target, rcond=None)[0].reshape(n_stages, 1)
+        else:
+            result = minimize(
+                self._corrective_objective,
+                w0.ravel(),
+                args=(loss, y, sw, init, stacked),
+                jac=True,
+                method="L-BFGS-B",
+                options={"maxiter": 200},
+            )
+            candidate = np.asarray(result.x, dtype=np.float64).reshape(n_stages, k_out)
+        if np.all(np.isfinite(candidate)):
+            f1 = self._corrective_objective(candidate.ravel(), loss, y, sw, init, stacked)[0]
+            if f1 <= f0:
+                return list(candidate)
+        return list(w0)
+
+    # ------------------------------------------------------------------ prediction
+
+    def _validate_x_predict(self, X: ArrayLike) -> FloatArray:
+        check_is_fitted(self)
+        return np.asarray(validate_data(self, X, reset=False, dtype=np.float64))
+
+    def _raw_predict(self, X: ArrayLike) -> FloatArray:
+        X_arr = self._validate_x_predict(X)
+        outputs = self._stage_outputs(X_arr)
+        return _accumulate(
+            self.init_raw_prediction_, outputs, self.estimator_weights_, X_arr.shape[0]
+        )
+
+    def _staged_raw_predict(self, X: ArrayLike) -> Iterator[FloatArray]:
+        X_arr = self._validate_x_predict(X)
+        outputs = self._stage_outputs(X_arr)
+        n = X_arr.shape[0]
+        init = self.init_raw_prediction_
+        history = self.estimator_weights_history_
+        if history is None:
+            raw = np.tile(init, (n, 1))
+            for j, out in enumerate(outputs):
+                raw += out * self.estimator_weights_[j]
+                yield raw.copy()
+        else:
+            for m in range(len(outputs)):
+                yield _accumulate(init, outputs[: m + 1], history[m], n)
+
+    @property
+    def feature_importances_(self) -> FloatArray:
+        """Coarse impurity-free feature importances, shape ``(n_features_in_,)``.
+
+        The training-loss reduction achieved by each stage's own step (before any corrective
+        re-weighting; negative reductions count as zero) is split equally among the ``K``
+        learners of the stage and then equally among the features each learner saw, summed
+        over stages and normalised to sum to 1 (all zeros if no stage reduced the loss).
+
+        This only says which features the stages that helped happened to see; it ignores how
+        a learner used them. For a model-agnostic measure use
+        :func:`sklearn.inspection.permutation_importance`.
+        """
+        check_is_fitted(self)
+        importances = np.zeros(self.n_features_in_)
+        for reduction, stage_features in zip(
+            self._stage_reductions, self.estimator_features_, strict=True
+        ):
+            share = max(float(reduction), 0.0) / len(stage_features)
+            for feats in stage_features:
+                importances[feats] += share / len(feats)
+        total = importances.sum()
+        return importances / total if total > 0 else importances
+
+    def save(self, path: Any) -> None:
+        """Save the model with :func:`qascade.serialization.save_model`.
+
+        Parameters
+        ----------
+        path : str or path-like
+            Destination file. See :func:`qascade.serialization.save_model` for the format;
+            the file contains a pickle and must only be loaded from a trusted source.
+        """
+        try:
+            module = importlib.import_module("qascade.serialization")
+            save_model = module.save_model
+        except (ImportError, AttributeError) as exc:
+            raise ImportError(
+                f"Saving needs qascade.serialization.save_model, which could not be imported "
+                f"({exc}). The model can still be pickled or saved with joblib.dump."
+            ) from exc
+        save_model(self, path)
+
+
+class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
+    """Gradient-boosted regressor whose weak learners are small circuits (or any regressor).
+
+    Parameters
+    ----------
+    loss : {"squared_error", "absolute_error", "huber"} or BaseLoss, default="squared_error"
+        Loss to minimise; see :mod:`qascade.losses`. ``"squared_error"`` is the half squared
+        error, as in scikit-learn.
+    n_estimators : int, default=20
+        Maximum number of boosting stages.
+    learning_rate : float, default=0.3
+        Shrinkage applied to every stage's step.
+    subsample : float in (0, 1], default=1.0
+        Fraction of training rows drawn without replacement for each stage.
+    max_features : int, float, "sqrt" or None, default=None
+        Features each weak learner sees, redrawn every stage. ``None``: all features, or the
+        learner's ``feature_capacity`` if that is smaller. int: that many (an error if larger
+        than the number of features or than ``feature_capacity``). float:
+        ``max(1, int(max_features * n_features))``; ``"sqrt"``: ``max(1, int(sqrt(n_features)))``;
+        both capped at ``feature_capacity``.
+    weak_learner : regressor or None, default=None
+        Any scikit-learn regressor, cloned for every stage. ``None`` builds a
+        ``qascade.learners.QCNNRegressor`` from the parameters ``n_qubits`` ... ``precision``,
+        which are ignored when a learner is given.
+    n_qubits : int, default=4
+        Qubits of the default QCNN learner.
+    depth : int or None, default=None
+        Number of QCNN levels (``None``: pool down to one qubit).
+    conv_reps : int, default=1
+        Convolution layers per QCNN level.
+    share_weights : bool, default=True
+        Share the parameters within each QCNN layer.
+    feature_map : str or callable, default="angle"
+        Feature map of the default learner.
+    ansatz : str or callable, default="qcnn"
+        Ansatz of the default learner.
+    optimizer : str or optimizer, default="adam"
+        Optimiser of the default learner.
+    max_iter : int, default=50
+        Training iterations of the default learner.
+    estimator : BaseEstimatorV2 or None, default=None
+        Qiskit Estimator primitive of the default learner (``None``: the built-in exact
+        statevector engine). Never a scikit-learn estimator.
+    pass_manager : PassManager or None, default=None
+        Transpiler pass manager of the default learner.
+    precision : float or None, default=None
+        Target precision passed to the Estimator primitive.
+    line_search : bool, default=True
+        Choose each stage's step by minimising the loss along the learner's outputs on the
+        in-bag rows; ``False`` uses step 1.
+    corrective : bool, default=False
+        After every stage re-optimise all stage weights jointly on the cached learner outputs
+        (no circuit executions), minimising the training loss plus
+        ``corrective_l2 * ||weights||**2``: exact for the squared error, L-BFGS-B otherwise;
+        kept only if the objective does not increase.
+    corrective_l2 : float, default=1e-6
+        Ridge penalty of the corrective step.
+    validation_fraction : float in (0, 1), default=0.1
+        Fraction of the data held out for early stopping.
+    n_iter_no_change : int or None, default=None
+        Enables early stopping: stop once the validation loss has not improved on the best
+        value so far by more than ``tol`` for this many consecutive stages, then truncate the
+        model to the stage with the lowest validation loss.
+    tol : float, default=1e-4
+        Minimum validation-loss improvement for early stopping.
+    max_circuit_executions : int or None, default=None
+        Do not start a new stage once the learners' summed ``usage_.circuit_executions``
+        reaches this budget (learners without ``usage_`` count as zero).
+    warm_start : bool, default=False
+        Keep the fitted stages and add new ones on the next ``fit``.
+    n_jobs : int or None, default=None
+        Joblib threads for prediction over stages. Results do not depend on it.
+    random_state : int, RandomState instance or None, default=None
+        Seeds subsampling, the validation split and the learners (see Notes).
+    verbose : int, default=0
+        Print one progress line per stage when positive.
+
+    Attributes
+    ----------
+    estimators_ : list of list of regressors
+        ``n_estimators_`` stages of one fitted learner each.
+    estimator_features_ : list of list of ndarray
+        Feature indices each learner was trained on (and is evaluated on).
+    estimator_weights_ : ndarray of shape (n_estimators_, 1)
+        Final stage weights, including the learning rate.
+    estimator_weights_history_ : list of ndarray or None
+        With ``corrective=True``, element ``m`` holds the weights of stages ``0..m`` as they
+        stood after stage ``m``; ``None`` otherwise.
+    init_raw_prediction_ : ndarray of shape (1,)
+        Constant initial prediction.
+    train_score_ : ndarray of shape (n_estimators_,)
+        Training loss after each stage (on the in-bag rows when ``subsample < 1``).
+    validation_score_ : ndarray of shape (n_estimators_,) or None
+        Validation loss after each stage when early stopping is enabled.
+    oob_improvement_ : ndarray of shape (n_estimators_,) or None
+        Loss decrease on the out-of-bag rows achieved by each stage when ``subsample < 1``
+        (NaN when a stage had no out-of-bag weight); ``None`` otherwise.
+    n_estimators_ : int
+        Number of fitted stages.
+    feature_importances_ : ndarray of shape (n_features_in_,)
+        Coarse loss-reduction importances (see the property's documentation).
+    usage_ : object or None
+        Sum of the learners' ``usage_`` resource counters, if they have one.
+    n_circuit_executions_ : int
+        Total hardware-equivalent circuit executions of all learners.
+    loss_ : BaseLoss
+        The fitted loss object.
+    n_features_in_ : int
+        Number of features seen during fit.
+    feature_names_in_ : ndarray of shape (n_features_in_,)
+        Feature names seen during fit (only when ``X`` has string column names).
+
+    See Also
+    --------
+    BoostedQCNNClassifier : The classification counterpart.
+    sklearn.ensemble.GradientBoostingRegressor : Boosting of decision trees.
+
+    Notes
+    -----
+    Every stage ``m`` draws its randomness (row subsample, feature subsets, learner seeds) from
+    its own generator ``default_rng(SeedSequence(entropy, spawn_key=(0, m)))``, where
+    ``entropy`` is fixed once per fresh fit from ``random_state``. Results are therefore
+    independent of ``n_jobs``, and a warm-started continuation equals one longer fit.
+
+    The learners' outputs on the training (and validation) rows are cached during fit, so the
+    line search, the corrective step, the scores and early stopping never re-evaluate a
+    learner.
+
+    Examples
+    --------
+    The examples use a classical weak learner so that they run without quantum code; drop
+    ``weak_learner`` to boost the default QCNN.
+
+    >>> from sklearn.datasets import make_regression
+    >>> from sklearn.tree import DecisionTreeRegressor
+    >>> from qascade.boosting import BoostedQCNNRegressor
+    >>> X, y = make_regression(n_samples=200, n_features=4, noise=1.0, random_state=0)
+    >>> model = BoostedQCNNRegressor(
+    ...     weak_learner=DecisionTreeRegressor(max_depth=3), n_estimators=30, random_state=0
+    ... ).fit(X, y)
+    >>> model.n_estimators_
+    30
+    >>> bool(model.score(X, y) > 0.9)
+    True
+    """
+
+    def _make_loss(self) -> BaseLoss:
+        loss = get_loss(self.loss, classification=False)
+        if loss.n_outputs != 1:
+            raise ValueError(
+                f"BoostedQCNNRegressor needs a loss with one output column; {loss!r} has "
+                f"{loss.n_outputs}."
+            )
+        return loss
+
+    def predict(self, X: ArrayLike) -> FloatArray:
+        """Predict regression targets.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples,)
+        """
+        return self._raw_predict(X)[:, 0]
+
+    def staged_predict(self, X: ArrayLike) -> Iterator[FloatArray]:
+        """Predict after each stage.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Yields
+        ------
+        ndarray of shape (n_samples,)
+            Exactly ``n_estimators_`` arrays; the last equals :meth:`predict`.
+        """
+        for raw in self._staged_raw_predict(X):
+            yield raw[:, 0]
+
+
+class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
+    """Gradient-boosted classifier whose weak learners are small circuits (or any regressor).
+
+    Binary problems boost the log-odds with :class:`~qascade.losses.LogLoss` (one learner per
+    stage); problems with ``K > 2`` classes use :class:`~qascade.losses.MultinomialLoss` with
+    one learner per class and stage.
+
+    Parameters
+    ----------
+    loss : "log_loss" or BaseLoss, default="log_loss"
+        ``"log_loss"`` picks the binary or multinomial loss from the number of classes. A
+        :class:`~qascade.losses.BaseLoss` instance must be a classification loss.
+    n_estimators : int, default=20
+        Maximum number of boosting stages.
+    learning_rate : float, default=0.3
+        Shrinkage applied to every stage's step.
+    subsample : float in (0, 1], default=1.0
+        Fraction of training rows drawn without replacement for each stage (shared by the
+        ``K`` learners of a stage).
+    max_features : int, float, "sqrt" or None, default=None
+        Features each weak learner sees, redrawn every stage and for every class. ``None``:
+        all features, or the learner's ``feature_capacity`` if that is smaller. int: that many
+        (an error if larger than the number of features or than ``feature_capacity``). float:
+        ``max(1, int(max_features * n_features))``; ``"sqrt"``:
+        ``max(1, int(sqrt(n_features)))``; both capped at ``feature_capacity``.
+    weak_learner : regressor or None, default=None
+        Any scikit-learn *regressor* (it is fitted to pseudo-residuals), cloned for every
+        stage and class. ``None`` builds a ``qascade.learners.QCNNRegressor`` from the
+        parameters ``n_qubits`` ... ``precision``, which are ignored when a learner is given.
+    n_qubits : int, default=4
+        Qubits of the default QCNN learner.
+    depth : int or None, default=None
+        Number of QCNN levels (``None``: pool down to one qubit).
+    conv_reps : int, default=1
+        Convolution layers per QCNN level.
+    share_weights : bool, default=True
+        Share the parameters within each QCNN layer.
+    feature_map : str or callable, default="angle"
+        Feature map of the default learner.
+    ansatz : str or callable, default="qcnn"
+        Ansatz of the default learner.
+    optimizer : str or optimizer, default="adam"
+        Optimiser of the default learner.
+    max_iter : int, default=50
+        Training iterations of the default learner.
+    estimator : BaseEstimatorV2 or None, default=None
+        Qiskit Estimator primitive of the default learner (``None``: the built-in exact
+        statevector engine). Never a scikit-learn estimator.
+    pass_manager : PassManager or None, default=None
+        Transpiler pass manager of the default learner.
+    precision : float or None, default=None
+        Target precision passed to the Estimator primitive.
+    line_search : bool, default=True
+        Choose each stage's steps by minimising the loss along the learners' outputs on the
+        in-bag rows (one coordinate sweep over the classes for the multinomial loss);
+        ``False`` uses step 1.
+    corrective : bool, default=False
+        After every stage re-optimise all stage weights jointly on the cached learner outputs
+        with L-BFGS-B (no circuit executions), minimising the training loss plus
+        ``corrective_l2 * ||weights||**2``; kept only if the objective does not increase.
+    corrective_l2 : float, default=1e-6
+        Ridge penalty of the corrective step.
+    validation_fraction : float in (0, 1), default=0.1
+        Fraction of the data held out (stratified) for early stopping.
+    n_iter_no_change : int or None, default=None
+        Enables early stopping: stop once the validation loss has not improved on the best
+        value so far by more than ``tol`` for this many consecutive stages, then truncate the
+        model to the stage with the lowest validation loss.
+    tol : float, default=1e-4
+        Minimum validation-loss improvement for early stopping.
+    max_circuit_executions : int or None, default=None
+        Do not start a new stage once the learners' summed ``usage_.circuit_executions``
+        reaches this budget (learners without ``usage_`` count as zero).
+    warm_start : bool, default=False
+        Keep the fitted stages and add new ones on the next ``fit``.
+    n_jobs : int or None, default=None
+        Joblib threads for the ``K`` learners of a stage and for prediction over stages.
+        Results do not depend on it.
+    random_state : int, RandomState instance or None, default=None
+        Seeds subsampling, the validation split and the learners (see Notes).
+    verbose : int, default=0
+        Print one progress line per stage when positive.
+
+    Attributes
+    ----------
+    classes_ : ndarray of shape (n_classes,)
+        Class labels.
+    estimators_ : list of list of regressors
+        ``n_estimators_`` stages of ``K`` fitted learners (``K = 1`` for binary problems).
+    estimator_features_ : list of list of ndarray
+        Feature indices each learner was trained on (and is evaluated on).
+    estimator_weights_ : ndarray of shape (n_estimators_, K)
+        Final stage weights, including the learning rate.
+    estimator_weights_history_ : list of ndarray or None
+        With ``corrective=True``, element ``m`` holds the weights of stages ``0..m`` as they
+        stood after stage ``m``; ``None`` otherwise.
+    init_raw_prediction_ : ndarray of shape (K,)
+        Initial log-odds (binary) or log-priors (multiclass).
+    train_score_ : ndarray of shape (n_estimators_,)
+        Training loss after each stage (on the in-bag rows when ``subsample < 1``).
+    validation_score_ : ndarray of shape (n_estimators_,) or None
+        Validation loss after each stage when early stopping is enabled.
+    oob_improvement_ : ndarray of shape (n_estimators_,) or None
+        Out-of-bag loss decrease of each stage when ``subsample < 1``; ``None`` otherwise.
+    n_estimators_ : int
+        Number of fitted stages.
+    feature_importances_ : ndarray of shape (n_features_in_,)
+        Coarse loss-reduction importances (see the property's documentation).
+    usage_ : object or None
+        Sum of the learners' ``usage_`` resource counters, if they have one.
+    n_circuit_executions_ : int
+        Total hardware-equivalent circuit executions of all learners.
+    loss_ : BaseLoss
+        The fitted loss object.
+    n_features_in_ : int
+        Number of features seen during fit.
+    feature_names_in_ : ndarray of shape (n_features_in_,)
+        Feature names seen during fit (only when ``X`` has string column names).
+
+    See Also
+    --------
+    BoostedQCNNRegressor : The regression counterpart.
+    sklearn.ensemble.GradientBoostingClassifier : Boosting of decision trees.
+
+    Notes
+    -----
+    Seeding, caching and early stopping work as described for
+    :class:`BoostedQCNNRegressor`. Unlike scikit-learn's ``GradientBoostingClassifier``, the
+    step of a stage is found by a line search along the learner's outputs, not by Newton
+    updates of tree leaves, so results differ from it even with tree learners.
+
+    Examples
+    --------
+    The example uses a classical weak learner so that it runs without quantum code; drop
+    ``weak_learner`` to boost the default QCNN.
+
+    >>> from sklearn.datasets import make_moons
+    >>> from sklearn.tree import DecisionTreeRegressor
+    >>> from qascade.boosting import BoostedQCNNClassifier
+    >>> X, y = make_moons(200, noise=0.2, random_state=0)
+    >>> clf = BoostedQCNNClassifier(
+    ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=20, random_state=0
+    ... ).fit(X, y)
+    >>> clf.predict_proba(X[:2]).shape
+    (2, 2)
+    >>> bool(clf.score(X, y) > 0.9)
+    True
+    """
+
+    _classification = True
+    _parameter_constraints: ClassVar[dict[str, Any]] = {
+        **_COMMON_CONSTRAINTS,
+        "loss": [StrOptions({"log_loss"}), BaseLoss],
+    }
+
+    def __init__(
+        self,
+        *,
+        loss: str | BaseLoss = "log_loss",
+        n_estimators: int = 20,
+        learning_rate: float = 0.3,
+        subsample: float = 1.0,
+        max_features: int | float | str | None = None,
+        weak_learner: Any = None,
+        n_qubits: int = 4,
+        depth: int | None = None,
+        conv_reps: int = 1,
+        share_weights: bool = True,
+        feature_map: Any = "angle",
+        ansatz: Any = "qcnn",
+        optimizer: Any = "adam",
+        max_iter: int = 50,
+        estimator: Any = None,
+        pass_manager: Any = None,
+        precision: float | None = None,
+        line_search: bool = True,
+        corrective: bool = False,
+        corrective_l2: float = 1e-6,
+        validation_fraction: float = 0.1,
+        n_iter_no_change: int | None = None,
+        tol: float = 1e-4,
+        max_circuit_executions: int | None = None,
+        warm_start: bool = False,
+        n_jobs: int | None = None,
+        random_state: Any = None,
+        verbose: int = 0,
+    ) -> None:
+        super().__init__(
+            loss=loss,
+            n_estimators=n_estimators,
+            learning_rate=learning_rate,
+            subsample=subsample,
+            max_features=max_features,
+            weak_learner=weak_learner,
+            n_qubits=n_qubits,
+            depth=depth,
+            conv_reps=conv_reps,
+            share_weights=share_weights,
+            feature_map=feature_map,
+            ansatz=ansatz,
+            optimizer=optimizer,
+            max_iter=max_iter,
+            estimator=estimator,
+            pass_manager=pass_manager,
+            precision=precision,
+            line_search=line_search,
+            corrective=corrective,
+            corrective_l2=corrective_l2,
+            validation_fraction=validation_fraction,
+            n_iter_no_change=n_iter_no_change,
+            tol=tol,
+            max_circuit_executions=max_circuit_executions,
+            warm_start=warm_start,
+            n_jobs=n_jobs,
+            random_state=random_state,
+            verbose=verbose,
+        )
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.classifier_tags.multi_class = True
+        tags.classifier_tags.multi_label = False
+        return tags
+
+    def _encode_targets(self, y: NDArray[Any], sample_weight: FloatArray, warm: bool) -> FloatArray:
+        check_classification_targets(y)
+        classes, encoded = np.unique(y, return_inverse=True)
+        if warm and not np.array_equal(classes, self.classes_):
+            raise ValueError(
+                f"warm_start=True needs the same classes as the previous fit "
+                f"({self.classes_.tolist()}); got {classes.tolist()}."
+            )
+        positive = np.bincount(encoded, weights=sample_weight, minlength=classes.size) > 0
+        n_positive = int(positive.sum())
+        if n_positive < 2:
+            raise ValueError(
+                f"y contains {n_positive} class with positive sample weight; "
+                f"{type(self).__name__} needs samples of at least 2 classes."
+            )
+        self.classes_ = classes
+        return encoded.astype(np.float64)
+
+    def _make_loss(self) -> BaseLoss:
+        return get_loss(self.loss, classification=True, n_classes=int(self.classes_.size))
+
+    def _labels_from_proba(self, proba: FloatArray) -> NDArray[Any]:
+        return np.asarray(self.classes_[np.argmax(proba, axis=1)])
+
+    @staticmethod
+    def _decision(raw: FloatArray) -> FloatArray:
+        return raw[:, 0] if raw.shape[1] == 1 else raw
+
+    def decision_function(self, X: ArrayLike) -> FloatArray:
+        """Raw scores: log-odds of ``classes_[1]`` (binary) or per-class scores.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples,) or (n_samples, n_classes)
+        """
+        return self._decision(self._raw_predict(X))
+
+    def staged_decision_function(self, X: ArrayLike) -> Iterator[FloatArray]:
+        """Raw scores after each stage.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Yields
+        ------
+        ndarray of shape (n_samples,) or (n_samples, n_classes)
+            Exactly ``n_estimators_`` arrays.
+        """
+        for raw in self._staged_raw_predict(X):
+            yield self._decision(raw)
+
+    def predict_proba(self, X: ArrayLike) -> FloatArray:
+        """Class probabilities.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_classes)
+            Columns follow ``classes_``.
+        """
+        return self.loss_.predict_proba(self._raw_predict(X))
+
+    def predict_log_proba(self, X: ArrayLike) -> FloatArray:
+        """Logarithm of the class probabilities, computed stably.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_classes)
+        """
+        return self.loss_.predict_log_proba(self._raw_predict(X))
+
+    def staged_predict_proba(self, X: ArrayLike) -> Iterator[FloatArray]:
+        """Class probabilities after each stage.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Yields
+        ------
+        ndarray of shape (n_samples, n_classes)
+            Exactly ``n_estimators_`` arrays.
+        """
+        for raw in self._staged_raw_predict(X):
+            yield self.loss_.predict_proba(raw)
+
+    def predict(self, X: ArrayLike) -> NDArray[Any]:
+        """Predict class labels (the most probable class).
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples,)
+        """
+        return self._labels_from_proba(self.predict_proba(X))
+
+    def staged_predict(self, X: ArrayLike) -> Iterator[NDArray[Any]]:
+        """Predict class labels after each stage.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Yields
+        ------
+        ndarray of shape (n_samples,)
+            Exactly ``n_estimators_`` arrays; the last equals :meth:`predict`.
+        """
+        for proba in self.staged_predict_proba(X):
+            yield self._labels_from_proba(proba)

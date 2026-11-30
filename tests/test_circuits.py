@@ -1,0 +1,646 @@
+"""Tests for qascade.circuits."""
+
+from __future__ import annotations
+
+import doctest
+from math import ceil, log2, pi
+from typing import Any
+
+import numpy as np
+import pytest
+from qiskit.circuit import Parameter, ParameterVector, QuantumCircuit
+from qiskit.circuit.library import SwapGate
+from qiskit.quantum_info import Operator, Pauli, SparsePauliOp, Statevector, partial_trace
+
+from qascade import circuits
+from qascade.circuits import (
+    angle_feature_map,
+    build_qcnn,
+    conv_block,
+    get_ansatz,
+    get_feature_map,
+    pool_block,
+    qcnn_ansatz,
+    readout_observable,
+)
+
+# ------------------------------------------------------------------------------------------
+# helpers: an instruction-level parser that is independent of the implementation
+# ------------------------------------------------------------------------------------------
+
+
+def _ops(circuit: QuantumCircuit) -> list[tuple[str, tuple[int, ...], Any]]:
+    out = []
+    for inst in circuit.data:
+        qubits = tuple(circuit.find_bit(q).index for q in inst.qubits)
+        param = inst.operation.params[0] if inst.operation.params else None
+        out.append((inst.operation.name, qubits, param))
+    return out
+
+
+def _is_fixed(param: Any, value: float) -> bool:
+    return not isinstance(param, Parameter) and np.isclose(float(param), value)
+
+
+def _parse_blocks(circuit: QuantumCircuit) -> list[dict[str, Any]]:
+    """Split an ansatz into conv/pool blocks, checking every gate against the spec."""
+    ops = _ops(circuit)
+    active = set(range(circuit.num_qubits))
+    blocks = []
+    i = 0
+    while i < len(ops):
+        name, (b,), p = ops[i]
+        assert name == "rz"
+        assert _is_fixed(p, -pi / 2)
+        assert ops[i + 1][:2] == ("cx", (b, ops[i + 1][1][1]))
+        a = ops[i + 1][1][1]
+        assert a in active, f"qubit {a} used after it was pooled away"
+        assert b in active, f"qubit {b} used after it was pooled away"
+        if ops[i + 2][:2] == ("rz", (a,)):  # convolution block
+            params = (ops[i + 2][2], ops[i + 3][2], ops[i + 5][2])
+            assert ops[i + 3][:2] == ("ry", (b,))
+            assert ops[i + 4][:2] == ("cx", (a, b))
+            assert ops[i + 5][:2] == ("ry", (b,))
+            assert ops[i + 6][:2] == ("cx", (b, a))
+            assert ops[i + 7][:2] == ("rz", (a,))
+            assert _is_fixed(ops[i + 7][2], pi / 2)
+            blocks.append(
+                {"kind": "conv", "a": a, "b": b, "params": params, "n_active": len(active)}
+            )
+            i += 8
+        else:  # pooling block
+            params = (ops[i + 2][2], ops[i + 4][2])
+            assert ops[i + 2][:2] == ("ry", (b,))
+            assert ops[i + 3][:2] == ("cx", (a, b))
+            assert ops[i + 4][:2] == ("ry", (b,))
+            blocks.append({"kind": "pool", "source": a, "sink": b, "params": params})
+            active.discard(a)
+            i += 5
+        for t in params:
+            assert isinstance(t, Parameter)
+    return blocks
+
+
+def _expected_count(n: int, depth: int | None, reps: int, shared: bool) -> int:
+    levels = ceil(log2(n)) if depth is None else depth
+    if shared:
+        return levels * (3 * reps + 2)
+    total, m = 0, n
+    for _ in range(levels):
+        total += 3 * reps * (m if m >= 3 else 1) + 2 * (m // 2)
+        m = (m + 1) // 2
+    return total
+
+
+def _expectation(
+    circuit: QuantumCircuit,
+    params: list[Parameter],
+    values: np.ndarray,
+    observable: SparsePauliOp,
+) -> float:
+    bound = circuit.assign_parameters(dict(zip(params, values, strict=True)))
+    return float(Statevector(bound).expectation_value(observable).real)
+
+
+# ------------------------------------------------------------------------------------------
+# angle_feature_map
+# ------------------------------------------------------------------------------------------
+
+
+def test_feature_map_one_feature_per_qubit() -> None:
+    qc = angle_feature_map(3)
+    assert qc.num_parameters == 3
+    assert [(n, q, p.name) for n, q, p in _ops(qc)] == [
+        ("ry", (0,), "x[0]"),
+        ("ry", (1,), "x[1]"),
+        ("ry", (2,), "x[2]"),
+    ]
+
+
+def test_feature_map_cyclic_repeat_when_fewer_features() -> None:
+    qc = angle_feature_map(5, 2, parameter_prefix="f")
+    assert [(q, p.name) for _, q, p in _ops(qc)] == [
+        ((0,), "f[0]"),
+        ((1,), "f[1]"),
+        ((2,), "f[0]"),
+        ((3,), "f[1]"),
+        ((4,), "f[0]"),
+    ]
+    assert [p.name for p in qc.parameters] == ["f[0]", "f[1]"]
+
+
+def test_feature_map_multiple_axes() -> None:
+    qc = angle_feature_map(2, 5, axes=["ry", "RZ", "rx"])
+    assert [(n, q, p.name) for n, q, p in _ops(qc)] == [
+        ("ry", (0,), "x[0]"),
+        ("ry", (1,), "x[1]"),
+        ("rz", (0,), "x[2]"),
+        ("rz", (1,), "x[3]"),
+        ("rx", (0,), "x[4]"),
+    ]
+
+
+def test_feature_map_single_string_axis_and_vector() -> None:
+    qc = angle_feature_map(2, axes="rx")
+    assert {n for n, _, _ in _ops(qc)} == {"rx"}
+    vector = qc.parameters[0].vector
+    assert isinstance(vector, ParameterVector)
+    assert list(vector) == list(qc.parameters)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"n_qubits": 0}, ValueError, "n_qubits must be at least 1"),
+        ({"n_qubits": 2.0}, TypeError, "n_qubits must be an integer"),
+        ({"n_qubits": True}, TypeError, "n_qubits must be an integer"),
+        ({"n_qubits": 2, "n_features": 0}, ValueError, "n_features must be at least 1"),
+        ({"n_qubits": 2, "n_features": 3}, ValueError, "too many"),
+        ({"n_qubits": 2, "n_features": 5, "axes": ("ry", "rz")}, ValueError, "capacity 4"),
+        ({"n_qubits": 2, "axes": ("ry", "rot")}, ValueError, "Unknown rotation axis"),
+        ({"n_qubits": 2, "axes": ()}, ValueError, "at least one"),
+        ({"n_qubits": 2, "axes": 3}, TypeError, "sequence of rotation names"),
+        ({"n_qubits": 2, "axes": ("ry", 1)}, TypeError, "axes entries must be strings"),
+        ({"n_qubits": 2, "parameter_prefix": ""}, ValueError, "non-empty"),
+        ({"n_qubits": 2, "parameter_prefix": 1}, TypeError, "must be a string"),
+    ],
+)
+def test_feature_map_errors(kwargs: dict[str, Any], error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        angle_feature_map(**kwargs)
+
+
+def test_feature_map_accepts_numpy_integers() -> None:
+    qc = angle_feature_map(np.int64(3), np.int32(2))
+    assert qc.num_qubits == 3
+    assert qc.num_parameters == 2
+
+
+# ------------------------------------------------------------------------------------------
+# conv_block / pool_block
+# ------------------------------------------------------------------------------------------
+
+
+def test_conv_block_gate_sequence() -> None:
+    t = ParameterVector("t", 3)
+    qc = QuantumCircuit(3)
+    assert conv_block(qc, t, 2, 0) is qc
+    ops = _ops(qc)
+    assert [(n, q) for n, q, _ in ops] == [
+        ("rz", (0,)),
+        ("cx", (0, 2)),
+        ("rz", (2,)),
+        ("ry", (0,)),
+        ("cx", (2, 0)),
+        ("ry", (0,)),
+        ("cx", (0, 2)),
+        ("rz", (2,)),
+    ]
+    assert np.isclose(float(ops[0][2]), -pi / 2)
+    assert [ops[k][2] for k in (2, 3, 5)] == list(t)
+    assert np.isclose(float(ops[7][2]), pi / 2)
+
+
+def test_pool_block_gate_sequence() -> None:
+    t = ParameterVector("t", 2)
+    qc = QuantumCircuit(3)
+    assert pool_block(qc, t, 2, 0) is qc
+    ops = _ops(qc)
+    assert [(n, q) for n, q, _ in ops] == [
+        ("rz", (0,)),
+        ("cx", (0, 2)),
+        ("ry", (0,)),
+        ("cx", (2, 0)),
+        ("ry", (0,)),
+    ]
+    assert np.isclose(float(ops[0][2]), -pi / 2)
+    assert [ops[k][2] for k in (2, 4)] == list(t)
+
+
+def test_pool_block_parameters_act_on_sink() -> None:
+    """Both pooling parameters change <Z_sink> for generic inputs (none is redundant)."""
+    rng = np.random.default_rng(11)
+    obs = SparsePauliOp("ZI")  # Z on the sink (qubit 1)
+    for _ in range(5):
+        prep = QuantumCircuit(2)
+        prep.ry(rng.uniform(0.3, 2.8), 0)
+        prep.ry(rng.uniform(0.3, 2.8), 1)
+        prep.cx(0, 1)
+        prep.rz(rng.uniform(-pi, pi), 1)
+        prep.ry(rng.uniform(0.3, 2.8), 1)
+        base = rng.uniform(-pi, pi, 2)
+
+        def value(angles: np.ndarray, prep: QuantumCircuit = prep) -> float:
+            qc = prep.copy()
+            pool_block(qc, list(angles), 0, 1)
+            return float(Statevector(qc).expectation_value(obs).real)
+
+        for k in range(2):
+            shifted = base.copy()
+            shifted[k] += 0.8
+            assert abs(value(shifted) - value(base)) > 1e-6
+
+
+def test_conv_block_zero_weights_is_swap() -> None:
+    qc = conv_block(QuantumCircuit(2), [0.0, 0.0, 0.0], 0, 1)
+    assert Operator(qc).equiv(Operator(SwapGate()))
+    # exact equality, not only up to a global phase
+    assert np.allclose(Operator(qc).data, Operator(SwapGate()).data)
+
+
+def test_conv_block_generic_is_entangling_not_identity() -> None:
+    rng = np.random.default_rng(1)
+    qc = conv_block(QuantumCircuit(2), list(rng.uniform(-pi, pi, 3)), 0, 1)
+    op = Operator(qc)
+    assert not op.equiv(Operator(np.eye(4)))
+    assert not op.equiv(Operator(SwapGate()))
+    state = Statevector.from_label("00").evolve(qc)
+    reduced = partial_trace(state, [1])
+    assert reduced.purity().real < 1 - 1e-3  # entangled
+
+
+def test_pool_block_zero_weights_maps_sink_z_to_source_z() -> None:
+    qc = pool_block(QuantumCircuit(2), [0.0, 0.0], 0, 1)
+    # Heisenberg picture: U^dagger Z_sink U = Z_source
+    evolved = Pauli("ZI").evolve(qc)  # Z on qubit 1 (sink)
+    assert evolved.equiv(Pauli("IZ"))
+
+
+@pytest.mark.parametrize(("block", "k"), [(conv_block, 3), (pool_block, 2)])
+def test_block_errors(block: Any, k: int) -> None:
+    qc = QuantumCircuit(2)
+    t = ParameterVector("t", k)
+    with pytest.raises(TypeError, match="QuantumCircuit"):
+        block("not a circuit", t, 0, 1)
+    with pytest.raises(ValueError, match=f"exactly {k} angles, got {k - 1}"):
+        block(qc, t[:-1], 0, 1)
+    with pytest.raises(ValueError, match=f"exactly {k} angles, got {k + 1}"):
+        block(qc, [*t, 0.0], 0, 1)
+    with pytest.raises(TypeError, match=f"sequence of {k} angles"):
+        block(qc, "abc", 0, 1)
+    with pytest.raises(TypeError, match=f"sequence of {k} angles"):
+        block(qc, 1.0, 0, 1)
+    with pytest.raises(TypeError, match="Parameter or a real number"):
+        block(qc, [*t[:-1], "x"], 0, 1)
+    with pytest.raises(TypeError, match="Parameter or a real number"):
+        block(qc, [*t[:-1], True], 0, 1)
+    with pytest.raises(ValueError, match="out of range"):
+        block(qc, t, 0, 2)
+    with pytest.raises(ValueError, match="at least 0"):
+        block(qc, t, -1, 1)
+    with pytest.raises(ValueError, match="different qubits"):
+        block(qc, t, 1, 1)
+    with pytest.raises(TypeError, match="integer"):
+        block(qc, t, 0.0, 1)
+    assert len(qc.data) == 0  # nothing appended on error
+
+
+# ------------------------------------------------------------------------------------------
+# qcnn_ansatz structure
+# ------------------------------------------------------------------------------------------
+
+ALL_SIZES = list(range(2, 17))
+
+
+@pytest.mark.parametrize("n", ALL_SIZES)
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("reps", [1, 2])
+def test_qcnn_structure_all_sizes(n: int, shared: bool, reps: int) -> None:
+    qc = qcnn_ansatz(n, conv_reps=reps, share_weights=shared)
+    # gate set: rz/ry with bare Parameters or fixed +-pi/2 rz, and cx only
+    for name, qubits, param in _ops(qc):
+        assert name in {"rz", "ry", "cx"}
+        if name == "cx":
+            assert len(qubits) == 2
+        elif isinstance(param, Parameter):
+            assert type(param).__name__ in {"Parameter", "ParameterVectorElement"}
+        else:
+            assert name == "rz"
+            assert np.isclose(abs(float(param)), pi / 2)
+    blocks = _parse_blocks(qc)  # also checks that pooled qubits are never touched again
+    pools = [b for b in blocks if b["kind"] == "pool"]
+    convs = [b for b in blocks if b["kind"] == "conv"]
+    assert len(pools) == n - 1  # each pool removes exactly one qubit
+    assert qc.metadata["readout_qubits"] == [n - 1]
+    assert qc.metadata["depth"] == ceil(log2(n))
+    assert qc.metadata["conv_reps"] == reps
+    assert qc.metadata["share_weights"] is shared
+    sources = {b["source"] for b in pools}
+    assert sources == set(range(n - 1))
+    assert qc.num_parameters == _expected_count(n, None, reps, shared)
+    # parameter order: w[0..P-1], first used in increasing order
+    names = [p.name for p in qc.parameters]
+    assert names == [f"w[{i}]" for i in range(qc.num_parameters)]
+    first_use: list[int] = []
+    for b in blocks:
+        for p in b["params"]:
+            idx = p.index
+            if idx not in first_use:
+                first_use.append(idx)
+    assert first_use == list(range(qc.num_parameters))
+    if not shared:
+        all_params = [p for b in blocks for p in b["params"]]
+        assert len(set(all_params)) == len(all_params) == qc.num_parameters
+    else:
+        assert len(convs) >= 1
+
+
+def test_qcnn_pairings_small_cases() -> None:
+    def layout(n: int) -> list[tuple[str, int, int]]:
+        out = []
+        for b in _parse_blocks(qcnn_ansatz(n)):
+            if b["kind"] == "conv":
+                out.append(("c", b["a"], b["b"]))
+            else:
+                out.append(("p", b["source"], b["sink"]))
+        return out
+
+    # two active qubits: one conv block, no duplicate wrap pair
+    assert layout(2) == [("c", 0, 1), ("p", 0, 1)]
+    assert layout(3) == [
+        ("c", 0, 1), ("c", 1, 2), ("c", 2, 0), ("p", 0, 1),
+        ("c", 1, 2), ("p", 1, 2),
+    ]  # fmt: skip
+    assert layout(4) == [
+        ("c", 0, 1), ("c", 2, 3), ("c", 1, 2), ("c", 3, 0), ("p", 0, 1), ("p", 2, 3),
+        ("c", 1, 3), ("p", 1, 3),
+    ]  # fmt: skip
+    assert layout(5) == [
+        ("c", 0, 1), ("c", 2, 3), ("c", 1, 2), ("c", 3, 4), ("c", 4, 0),
+        ("p", 0, 1), ("p", 2, 3),
+        ("c", 1, 3), ("c", 3, 4), ("c", 4, 1), ("p", 1, 3),
+        ("c", 3, 4), ("p", 3, 4),
+    ]  # fmt: skip
+
+
+def test_qcnn_shared_weights_per_layer() -> None:
+    qc = qcnn_ansatz(4, conv_reps=2)
+    blocks = _parse_blocks(qc)
+    layer_params = []
+    for b in blocks:
+        names = tuple(p.name for p in b["params"])
+        if not layer_params or layer_params[-1][0] != (b["kind"], names):
+            layer_params.append(((b["kind"], names), 1))
+    # level 1: conv, conv, pool; level 2: conv, conv, pool -> 6 layers (3, 3, 2 params)
+    assert [k for (k, _), _ in layer_params] == ["conv", "conv", "pool"] * 2
+    sizes = [3, 3, 2, 3, 3, 2]
+    starts = np.cumsum([0, *sizes[:-1]])
+    assert [names for (_, names), _ in layer_params] == [
+        tuple(f"w[{s0 + j}]" for j in range(size)) for s0, size in zip(starts, sizes, strict=True)
+    ]
+
+
+@pytest.mark.parametrize(("n", "depth", "readout"), [(4, 1, [1, 3]), (5, 1, [1, 3, 4]),
+                                                     (5, 2, [3, 4]), (8, 2, [3, 7]),
+                                                     (7, 3, [6])])  # fmt: skip
+@pytest.mark.parametrize("shared", [True, False])
+def test_qcnn_explicit_depth(n: int, depth: int, readout: list[int], shared: bool) -> None:
+    qc = qcnn_ansatz(n, depth=depth, share_weights=shared)
+    assert qc.metadata["readout_qubits"] == readout
+    assert qc.metadata["depth"] == depth
+    assert qc.num_parameters == _expected_count(n, depth, 1, shared)
+    blocks = _parse_blocks(qc)
+    surviving = set(range(n)) - {b["source"] for b in blocks if b["kind"] == "pool"}
+    assert sorted(surviving) == readout
+
+
+def test_qcnn_parameter_count_examples() -> None:
+    assert qcnn_ansatz(2).num_parameters == 5
+    assert qcnn_ansatz(4).num_parameters == 10
+    assert qcnn_ansatz(5).num_parameters == 15
+    # 5 qubits unshared: conv blocks 5 + 3 + 1, pool blocks 2 + 1 + 1
+    assert qcnn_ansatz(5, share_weights=False).num_parameters == 3 * 9 + 2 * 4
+    assert qcnn_ansatz(8, conv_reps=3).num_parameters == 3 * (3 * 3 + 2)
+    # 4 qubits unshared, 2 reps: level 1 has 2 x 4 conv + 2 pool, level 2 has 2 x 1 conv + 1 pool
+    assert qcnn_ansatz(4, share_weights=False, conv_reps=2).num_parameters == 3 * 10 + 2 * 3
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"n_qubits": 1}, ValueError, "n_qubits must be at least 2"),
+        ({"n_qubits": "4"}, TypeError, "n_qubits must be an integer"),
+        ({"n_qubits": 4, "depth": 3}, ValueError, r"depth=3 is larger than the maximum of 2"),
+        ({"n_qubits": 4, "depth": 0}, ValueError, "depth must be at least 1"),
+        ({"n_qubits": 4, "depth": 1.5}, TypeError, "depth must be an integer"),
+        ({"n_qubits": 4, "conv_reps": 0}, ValueError, "conv_reps must be at least 1"),
+        ({"n_qubits": 4, "share_weights": 1}, TypeError, "share_weights must be a bool"),
+        ({"n_qubits": 4, "parameter_prefix": None}, TypeError, "parameter_prefix"),
+    ],
+)
+def test_qcnn_errors(kwargs: dict[str, Any], error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        qcnn_ansatz(**kwargs)
+
+
+def test_qcnn_depth_error_suggests_none() -> None:
+    with pytest.raises(ValueError, match="depth=None"):
+        qcnn_ansatz(2, depth=2)
+
+
+# ------------------------------------------------------------------------------------------
+# readout_observable
+# ------------------------------------------------------------------------------------------
+
+
+def test_readout_observable_mean_z() -> None:
+    obs = readout_observable(4, [1, 3])
+    expected = SparsePauliOp(["IIZI", "ZIII"], coeffs=[0.5, 0.5])
+    assert obs.equiv(expected)
+    assert obs.num_qubits == 4
+    single = readout_observable(3, (np.int64(0),))
+    assert single.equiv(SparsePauliOp("IIZ"))
+
+
+@pytest.mark.parametrize(
+    ("args", "error", "match"),
+    [
+        ((3, []), ValueError, "at least one"),
+        ((3, [3]), ValueError, "out of range"),
+        ((3, [1, 1]), ValueError, "distinct"),
+        ((3, [-1]), ValueError, "at least 0"),
+        ((3, "0"), TypeError, "sequence of ints"),
+        ((3, 0), TypeError, "sequence of ints"),
+        ((3, [0.0]), TypeError, "integer"),
+        ((0, [0]), ValueError, "n_qubits"),
+    ],
+)
+def test_readout_observable_errors(args: tuple[Any, Any], error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        readout_observable(*args)
+
+
+# ------------------------------------------------------------------------------------------
+# build_qcnn
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("n", "d"), [(2, 1), (2, 2), (3, 3), (4, 2), (5, 5), (6, 12), (16, 3)])
+@pytest.mark.parametrize("shared", [True, False])
+def test_build_qcnn_parameters(n: int, d: int, shared: bool) -> None:
+    axes = ("ry", "rz") if d > n else ("ry",)
+    qc, x, w, obs = build_qcnn(n, d, axes=axes, share_weights=shared)
+    assert isinstance(x, ParameterVector)
+    assert [p.name for p in x] == [f"x[{j}]" for j in range(d)]
+    assert [p.name for p in w] == [f"w[{i}]" for i in range(len(w))]
+    assert len(w) == _expected_count(n, None, 1, shared)
+    assert set(qc.parameters) == set(x) | set(w)
+    assert qc.num_parameters == d + len(w)
+    assert qc.metadata["readout_qubits"] == [n - 1]
+    assert obs.equiv(readout_observable(n, [n - 1]))
+    assert qc.name == "qcnn"
+
+
+def test_build_qcnn_options_and_defaults() -> None:
+    qc, x, w, obs = build_qcnn(
+        4, depth=1, conv_reps=2, feature_prefix="feat", weight_prefix="theta"
+    )
+    assert len(x) == 4
+    assert x.name == "feat"
+    assert w[0].name == "theta[0]"
+    assert qc.metadata["readout_qubits"] == [1, 3]
+    assert obs.equiv(SparsePauliOp(["IIZI", "ZIII"], coeffs=[0.5, 0.5]))
+
+
+def test_build_qcnn_errors() -> None:
+    with pytest.raises(ValueError, match="must differ"):
+        build_qcnn(3, 3, feature_prefix="p", weight_prefix="p")
+    with pytest.raises(ValueError, match="n_qubits must be at least 2"):
+        build_qcnn(1, 1)
+    with pytest.raises(ValueError, match="too many"):
+        build_qcnn(3, 4)
+    with pytest.raises(TypeError, match="weight_prefix"):
+        build_qcnn(3, 3, weight_prefix=3)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        build_qcnn(3, 3, bogus=1)  # type: ignore[call-arg]
+
+
+# ------------------------------------------------------------------------------------------
+# functional checks with Statevector
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("shared", [True, False])
+def test_readout_depends_on_every_feature(n: int, shared: bool) -> None:
+    rng = np.random.default_rng(100 + n)
+    for d in range(1, n + 1):
+        qc, x, w, obs = build_qcnn(n, d, share_weights=shared)
+        params = [*x, *w]
+        xv = rng.uniform(0.2, pi - 0.2, d)
+        wv = rng.uniform(-pi, pi, len(w))
+        base = _expectation(qc, params, np.concatenate([xv, wv]), obs)
+        assert -1 - 1e-12 <= base <= 1 + 1e-12
+        for j in range(d):
+            shifted = xv.copy()
+            shifted[j] += 0.7
+            value = _expectation(qc, params, np.concatenate([shifted, wv]), obs)
+            assert abs(value - base) > 1e-6, f"feature {j} has no effect (n={n}, d={d})"
+
+
+def _redundant_weight_indices(qc: QuantumCircuit) -> set[int]:
+    redundant = set()
+    for b in _parse_blocks(qc):
+        if b["kind"] == "conv" and b["n_active"] == 2:
+            redundant.add(b["params"][0].index)
+    return redundant
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("reps", [1, 2])
+def test_readout_depends_on_weights(n: int, shared: bool, reps: int) -> None:
+    """Every weight matters except the documented redundant ones, which have zero effect."""
+    rng = np.random.default_rng(7 * n + reps)
+    qc, x, w, obs = build_qcnn(n, n, share_weights=shared, conv_reps=reps)
+    params = [*x, *w]
+    redundant = _redundant_weight_indices(qcnn_ansatz(n, share_weights=shared, conv_reps=reps))
+    assert redundant  # documented: conv t0 in the final two-qubit level
+    xv = rng.uniform(0.2, pi - 0.2, n)
+    wv = rng.uniform(-pi, pi, len(w))
+    base = _expectation(qc, params, np.concatenate([xv, wv]), obs)
+    for i in range(len(w)):
+        shifted = wv.copy()
+        shifted[i] += 0.9
+        delta = abs(_expectation(qc, params, np.concatenate([xv, shifted]), obs) - base)
+        if i in redundant:
+            assert delta < 1e-10, f"weight {i} documented as redundant but changes the readout"
+        else:
+            assert delta > 1e-6, f"weight {i} has no effect (n={n})"
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("shared", [True, False])
+def test_every_pooling_parameter_affects_readout(n: int, shared: bool) -> None:
+    rng = np.random.default_rng(1000 + n)
+    qc, x, w, obs = build_qcnn(n, n, share_weights=shared)
+    pool_params = {
+        p.index for b in _parse_blocks(qcnn_ansatz(n, share_weights=shared))
+        if b["kind"] == "pool" for p in b["params"]
+    }  # fmt: skip
+    assert len(pool_params) == (2 * ceil(log2(n)) if shared else 2 * (n - 1))
+    params = [*x, *w]
+    xv = rng.uniform(0.2, pi - 0.2, n)
+    wv = rng.uniform(-pi, pi, len(w))
+    base = _expectation(qc, params, np.concatenate([xv, wv]), obs)
+    for i in sorted(pool_params):
+        shifted = wv.copy()
+        shifted[i] += 0.8
+        delta = abs(_expectation(qc, params, np.concatenate([xv, shifted]), obs) - base)
+        assert delta > 1e-6, f"pooling weight {i} has no effect (n={n}, shared={shared})"
+
+
+@pytest.mark.parametrize(("n", "depth"), [(2, None), (3, None), (4, None), (5, None), (6, 1),
+                                          (7, 2), (8, None)])  # fmt: skip
+def test_zero_weights_give_mean_cosine(n: int, depth: int | None) -> None:
+    """With zero weights the readout is the mean of cos(angle) on k input qubits."""
+    rng = np.random.default_rng(n)
+    qc, x, w, obs = build_qcnn(n, n, depth=depth)
+    xv = rng.uniform(0, pi, n)
+    value = _expectation(qc, [*x, *w], np.concatenate([xv, np.zeros(len(w))]), obs)
+    ansatz = qcnn_ansatz(n, depth=depth)
+    zero = ansatz.assign_parameters(np.zeros(ansatz.num_parameters))
+    sources = []
+    for q in ansatz.metadata["readout_qubits"]:
+        label = ["I"] * n
+        label[n - 1 - q] = "Z"
+        evolved = Pauli("".join(label)).evolve(zero)  # Heisenberg picture
+        assert evolved.phase == 0
+        assert sum(evolved.z) == 1
+        assert not evolved.x.any()
+        sources.append(int(np.flatnonzero(evolved.z)[0]))
+    assert len(set(sources)) == len(sources)
+    assert np.isclose(value, np.mean(np.cos(xv[sources])))
+    if n == 2:
+        assert np.isclose(value, np.cos(xv[1]))
+
+
+# ------------------------------------------------------------------------------------------
+# registries and docstrings
+# ------------------------------------------------------------------------------------------
+
+
+def test_registries() -> None:
+    assert get_feature_map("angle") is angle_feature_map
+    assert get_feature_map(" Angle ") is angle_feature_map
+    assert get_ansatz("qcnn") is qcnn_ansatz
+
+    def custom(n_qubits: int) -> QuantumCircuit:
+        return QuantumCircuit(n_qubits)
+
+    assert get_ansatz(custom) is custom
+    assert get_feature_map(custom) is custom
+    with pytest.raises(ValueError, match=r"Unknown feature map 'zz'.*'angle'"):
+        get_feature_map("zz")
+    with pytest.raises(ValueError, match=r"Unknown ansatz 'mera'.*'qcnn'"):
+        get_ansatz("mera")
+    with pytest.raises(TypeError, match="name or a callable"):
+        get_ansatz(3)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="name or a callable"):
+        get_feature_map(None)  # type: ignore[arg-type]
+
+
+def test_docstring_examples() -> None:
+    result = doctest.testmod(circuits, raise_on_error=False)
+    assert result.attempted > 0
+    assert result.failed == 0

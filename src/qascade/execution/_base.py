@@ -1,0 +1,316 @@
+"""Engine interfaces and resource accounting shared by all execution engines."""
+
+from __future__ import annotations
+
+import operator
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from dataclasses import dataclass, fields
+from typing import Any
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+from qascade.exceptions import NotSupportedError
+
+__all__ = ["CompiledCircuit", "ExpectationEngine", "ResourceUsage"]
+
+
+@dataclass
+class ResourceUsage:
+    """Running count of the quantum resources an object has consumed.
+
+    Both engines count in the same hardware-equivalent unit, so budgets are comparable across
+    backends.
+
+    Parameters
+    ----------
+    expectation_evaluations : int, default=0
+        Number of (parameter set, observable) expectation values requested.
+    gradient_evaluations : int, default=0
+        Number of per-sample gradients requested.
+    circuit_executions : int, default=0
+        Hardware-equivalent circuit executions: one per expectation value, plus two per shifted
+        gate occurrence per sample for a gradient (what the parameter-shift rule needs on
+        hardware), whatever engine actually did the work.
+
+    Examples
+    --------
+    >>> a = ResourceUsage(expectation_evaluations=2, circuit_executions=2)
+    >>> b = ResourceUsage(expectation_evaluations=1, gradient_evaluations=1, circuit_executions=5)
+    >>> (a + b).as_dict()
+    {'expectation_evaluations': 3, 'gradient_evaluations': 1, 'circuit_executions': 7}
+    >>> sum([a, b], ResourceUsage()) == a + b
+    True
+    """
+
+    expectation_evaluations: int = 0
+    gradient_evaluations: int = 0
+    circuit_executions: int = 0
+
+    def __add__(self, other: object) -> ResourceUsage:
+        if not isinstance(other, ResourceUsage):
+            return NotImplemented
+        return ResourceUsage(
+            expectation_evaluations=self.expectation_evaluations + other.expectation_evaluations,
+            gradient_evaluations=self.gradient_evaluations + other.gradient_evaluations,
+            circuit_executions=self.circuit_executions + other.circuit_executions,
+        )
+
+    def __radd__(self, other: object) -> ResourceUsage:
+        # Lets the built-in ``sum`` work without an explicit start value.
+        if isinstance(other, int) and not isinstance(other, bool) and other == 0:
+            return self.copy()
+        return NotImplemented
+
+    def __iadd__(self, other: object) -> ResourceUsage:
+        if not isinstance(other, ResourceUsage):
+            return NotImplemented
+        self.expectation_evaluations += other.expectation_evaluations
+        self.gradient_evaluations += other.gradient_evaluations
+        self.circuit_executions += other.circuit_executions
+        return self
+
+    def copy(self) -> ResourceUsage:
+        """Return an independent copy.
+
+        Returns
+        -------
+        ResourceUsage
+            A new object with the same counts.
+        """
+        return ResourceUsage(**self.as_dict())
+
+    def as_dict(self) -> dict[str, int]:
+        """Return the counts as a plain dictionary.
+
+        Returns
+        -------
+        dict of str to int
+            Field name to count, in declaration order.
+        """
+        return {f.name: int(getattr(self, f.name)) for f in fields(self)}
+
+
+class CompiledCircuit(ABC):
+    """One circuit and one observable, ready for repeated evaluation.
+
+    Instances are created by :meth:`ExpectationEngine.compile`. The public methods validate
+    their inputs and update :attr:`usage`; subclasses implement the private hooks
+    ``_expectation`` and ``_value_and_gradient`` only, so accounting is identical for every
+    engine.
+
+    Parameters
+    ----------
+    parameters : tuple of qiskit.circuit.Parameter
+        Column order of the ``values`` arrays.
+    shift_counts : numpy.ndarray of shape (num_parameters,)
+        For each parameter column, the number of gate occurrences whose angle depends on it
+        (the gates a parameter-shift gradient would have to shift).
+
+    Attributes
+    ----------
+    parameters : tuple of qiskit.circuit.Parameter
+        Column order of the ``values`` arrays.
+    usage : ResourceUsage
+        Running total of the resources this object has consumed.
+    """
+
+    def __init__(self, parameters: tuple[Any, ...], shift_counts: NDArray[np.int64]) -> None:
+        self.parameters: tuple[Any, ...] = tuple(parameters)
+        self.usage = ResourceUsage()
+        self._shift_counts = np.asarray(shift_counts, dtype=np.int64)
+        if self._shift_counts.shape != (len(self.parameters),):
+            raise ValueError("shift_counts must have one entry per parameter.")
+
+    @property
+    def num_parameters(self) -> int:
+        """Number of parameter columns expected in ``values``."""
+        return len(self.parameters)
+
+    @property
+    @abstractmethod
+    def supports_gradient(self) -> bool:
+        """Whether :meth:`value_and_gradient` is available for this circuit."""
+
+    def expectation(self, values: ArrayLike) -> NDArray[np.float64]:
+        """Evaluate the expectation value of the observable for a batch of parameter sets.
+
+        Parameters
+        ----------
+        values : array-like of shape (n, num_parameters)
+            One parameter set per row, columns ordered as :attr:`parameters`.
+
+        Returns
+        -------
+        numpy.ndarray of shape (n,)
+            The expectation values.
+
+        Raises
+        ------
+        ValueError
+            If ``values`` has the wrong shape or contains non-finite entries.
+        """
+        x = self._check_values(values)
+        n = x.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+        out = np.asarray(self._expectation(x), dtype=np.float64)
+        self.usage.expectation_evaluations += n
+        self.usage.circuit_executions += n
+        return out
+
+    def value_and_gradient(
+        self, values: ArrayLike, wrt: Sequence[int]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate expectation values and their gradients for a batch of parameter sets.
+
+        Parameters
+        ----------
+        values : array-like of shape (n, num_parameters)
+            One parameter set per row, columns ordered as :attr:`parameters`.
+        wrt : sequence of int
+            The parameter columns to differentiate with respect to, without repeats. The
+            gradient columns follow this order.
+
+        Returns
+        -------
+        values : numpy.ndarray of shape (n,)
+            The expectation values.
+        gradient : numpy.ndarray of shape (n, len(wrt))
+            ``gradient[i, k]`` is the derivative of the expectation value of row ``i`` with
+            respect to parameter column ``wrt[k]``.
+
+        Raises
+        ------
+        NotSupportedError
+            If the circuit contains a gate for which this engine cannot compute gradients.
+        ValueError
+            If ``values`` or ``wrt`` is invalid.
+
+        Notes
+        -----
+        On ``n`` samples this adds ``n`` to ``usage.expectation_evaluations`` and to
+        ``usage.gradient_evaluations``, and ``n * (1 + 2 * G)`` to ``usage.circuit_executions``,
+        where ``G`` is the number of gate occurrences whose angle depends on a parameter in
+        ``wrt``.
+        """
+        x = self._check_values(values)
+        columns = self._check_wrt(wrt)
+        if not self.supports_gradient:
+            raise NotSupportedError(self._gradient_unsupported_message())
+        n = x.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64), np.zeros((0, len(columns)), dtype=np.float64)
+        value, gradient = self._value_and_gradient(x, columns)
+        value = np.asarray(value, dtype=np.float64)
+        gradient = np.asarray(gradient, dtype=np.float64)
+        shifted = int(self._shift_counts[list(columns)].sum()) if columns else 0
+        self.usage.expectation_evaluations += n
+        self.usage.gradient_evaluations += n
+        self.usage.circuit_executions += n * (1 + 2 * shifted)
+        return value, gradient
+
+    @abstractmethod
+    def _expectation(self, values: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Compute expectation values for validated ``values`` of shape (n, P), n >= 1."""
+
+    @abstractmethod
+    def _value_and_gradient(
+        self, values: NDArray[np.float64], wrt: tuple[int, ...]
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Compute values and gradients for validated inputs, n >= 1."""
+
+    def _gradient_unsupported_message(self) -> str:
+        return (
+            f"{type(self).__name__} cannot compute gradients for this circuit; "
+            "use optimizer='spsa'."
+        )
+
+    def _check_values(self, values: ArrayLike) -> NDArray[np.float64]:
+        try:
+            x = np.asarray(values, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"values must be a real numeric array: {exc}") from exc
+        if x.ndim != 2 or x.shape[1] != self.num_parameters:
+            raise ValueError(
+                f"values must have shape (n, {self.num_parameters}) with one column per "
+                f"parameter in `parameters`; got shape {x.shape}. For a single parameter set "
+                "use values.reshape(1, -1)."
+            )
+        if not np.all(np.isfinite(x)):
+            raise ValueError("values contains NaN or infinite entries.")
+        return x
+
+    def _check_wrt(self, wrt: Sequence[int]) -> tuple[int, ...]:
+        if isinstance(wrt, (str, bytes)) or not isinstance(wrt, (Sequence, np.ndarray)):
+            raise TypeError(
+                f"wrt must be a sequence of integer column indices; got {type(wrt).__name__}."
+            )
+        columns: list[int] = []
+        for item in wrt:
+            if isinstance(item, bool):
+                raise TypeError("wrt must contain integer column indices, not booleans.")
+            try:
+                index = operator.index(item)
+            except TypeError as exc:
+                raise TypeError(f"wrt must contain integer column indices; got {item!r}.") from exc
+            if not 0 <= index < self.num_parameters:
+                raise ValueError(
+                    f"wrt index {index} is out of range for {self.num_parameters} parameters."
+                )
+            columns.append(index)
+        if len(set(columns)) != len(columns):
+            raise ValueError(f"wrt contains repeated columns: {columns}.")
+        return tuple(columns)
+
+
+class ExpectationEngine(ABC):
+    """Turns a circuit and an observable into a :class:`CompiledCircuit`.
+
+    Subclasses are :class:`~qascade.execution.StatevectorEngine` (built-in exact simulator)
+    and :class:`~qascade.execution.PrimitiveEngine` (any Qiskit ``BaseEstimatorV2``).
+    """
+
+    @property
+    @abstractmethod
+    def exact(self) -> bool:
+        """True when results carry no sampling or device noise."""
+
+    @abstractmethod
+    def compile(
+        self,
+        circuit: Any,
+        observable: Any,
+        parameters: Sequence[Any] | None = None,
+    ) -> CompiledCircuit:
+        """Prepare a circuit and an observable for repeated evaluation.
+
+        Parameters
+        ----------
+        circuit : qiskit.QuantumCircuit
+            The parameterised circuit, acting on the all-zero state.
+        observable : qiskit.quantum_info.SparsePauliOp
+            A Hermitian observable on the same number of qubits.
+        parameters : sequence of qiskit.circuit.Parameter, optional
+            Column order of the ``values`` arrays. Must contain every parameter of the circuit
+            (extra parameters are allowed and have zero gradient). Defaults to
+            ``tuple(circuit.parameters)``.
+
+        Returns
+        -------
+        CompiledCircuit
+            The compiled object.
+        """
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive integer; got {value!r}.")
+    try:
+        result = operator.index(value)
+    except TypeError as exc:
+        raise TypeError(f"{name} must be a positive integer; got {value!r}.") from exc
+    if result < 1:
+        raise ValueError(f"{name} must be a positive integer; got {result}.")
+    return result

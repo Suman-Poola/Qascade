@@ -1,0 +1,194 @@
+name: Release
+
+# Publishing uses PyPI/TestPyPI Trusted Publishing (OIDC). No API tokens are stored.
+# One-time setup (maintainer):
+#   - On pypi.org and test.pypi.org, add a (pending) trusted publisher for project "qascade":
+#     owner Suman-Poola, repository Qascade, workflow release.yml,
+#     environment "pypi" (PyPI) and "testpypi" (TestPyPI).
+#   - In GitHub, create the environments "testpypi" and "pypi" (see the warning on publish-pypi).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Read version and verify it matches the tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          text = Path("src/qascade/_version.py").read_text(encoding="utf-8")
+          match = re.search(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", text, re.MULTILINE)
+          if match is None:
+              sys.exit("Could not find __version__ in src/qascade/_version.py")
+          version = match.group(1)
+
+          if os.environ["REF_TYPE"] == "tag":
+              tag = os.environ["REF_NAME"]
+              tag_version = tag[1:] if tag.startswith("v") else tag
+              if tag_version != version:
+                  sys.exit(
+                      f"Tag {tag} (version {tag_version!r}) does not match __version__ "
+                      f"{version!r} in src/qascade/_version.py. Fix the version or the tag."
+                  )
+
+          # PEP 440 pre-release or dev markers: a, b, rc, dev (for example 0.1.0rc1, 0.1.0.dev0).
+          prerelease = re.search(r"(a|b|rc|dev)\d*", version) is not None
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"prerelease={'true' if prerelease else 'false'}\n")
+          print(f"version={version} prerelease={prerelease}")
+          PY
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+      - name: Check metadata
+        run: twine check --strict dist/*
+      - name: Upload dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/qascade
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  verify-testpypi:
+    name: verify-testpypi (${{ matrix.os }})
+    needs: [build, publish-testpypi]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Write smoke script
+        run: |
+          cat > smoke.py <<'PY'
+          import sys
+
+          import qascade
+          from qascade import BoostedQCNNClassifier
+          from sklearn.datasets import make_moons
+
+          print("qascade", qascade.__version__)
+          assert qascade.__version__ == sys.argv[1], (qascade.__version__, sys.argv[1])
+          X, y = make_moons(40, noise=0.2, random_state=0)
+          model = BoostedQCNNClassifier(n_estimators=2, max_iter=5, random_state=0).fit(X, y)
+          print("training accuracy:", model.score(X, y))
+          PY
+      - name: Install from TestPyPI in a fresh venv (with retries) and run smoke test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m venv venv
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=venv/Scripts/python; else PY=venv/bin/python; fi
+          # TestPyPI indexing can lag behind the upload, so retry.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if "$PY" -m pip install --no-cache-dir \
+                --index-url https://test.pypi.org/simple/ \
+                --extra-index-url https://pypi.org/simple/ \
+                "qascade==${VERSION}"; then
+              break
+            fi
+            if [ "$attempt" = "10" ]; then
+              echo "qascade==${VERSION} not installable from TestPyPI after 10 attempts" >&2
+              exit 1
+            fi
+            echo "Attempt $attempt failed; retrying in 30 s"
+            sleep 30
+          done
+          "$PY" smoke.py "$VERSION"
+
+  publish-pypi:
+    # Real PyPI: only for final-release tags (no a, b, rc or dev markers in the version).
+    needs: [build, verify-testpypi]
+    if: github.ref_type == 'tag' && needs.build.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    # !!! IMPORTANT !!!
+    # The GitHub environment "pypi" MUST be configured (Settings > Environments > pypi) with a
+    # REQUIRED REVIEWER (the maintainer) so that publishing to the real PyPI always waits for
+    # manual approval. Do not remove that protection rule. Releases to PyPI cannot be undone.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/qascade
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      # Publishing the GitHub Release is what triggers Zenodo archiving.
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true

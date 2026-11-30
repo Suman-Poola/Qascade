@@ -1,0 +1,657 @@
+"""Feature maps, the QCNN ansatz and readout observables.
+
+This module only builds Qiskit circuits; it never executes them. Every parameterised gate the
+ansatz emits is an ``rz`` or ``ry`` rotation whose angle is a bare
+:class:`~qiskit.circuit.Parameter`, and the only entangling gate is ``cx``, so the two-term
+parameter-shift rule applies to every weight.
+
+QCNN layout
+-----------
+The ansatz works on an ordered list of *active* qubits, initially ``[0, 1, ..., n - 1]``. A
+*level* is ``conv_reps`` convolution layers followed by one pooling layer.
+
+* **Convolution layer** on ``m`` active qubits ``A``: :func:`conv_block` on the even pairs
+  ``(A[0], A[1]), (A[2], A[3]), ...``, then on the odd pairs ``(A[1], A[2]), (A[3], A[4]), ...``,
+  then, when ``m > 2``, on the wrap-around pair ``(A[m - 1], A[0])``. With exactly two active
+  qubits there is a single block ``(A[0], A[1])`` (the wrap pair would duplicate it), so a layer
+  has ``m`` blocks when ``m >= 3`` and one block when ``m == 2``.
+* **Pooling layer**: :func:`pool_block` on ``(source, sink) = (A[2i], A[2i + 1])``; each source is
+  removed from the active set and never acted on again. With an odd ``m`` the last active qubit
+  is unpaired and stays active. The surviving active list is ``A[1::2]`` plus ``A[-1]`` when
+  ``m`` is odd, so the number of active qubits goes from ``m`` to ``ceil(m / 2)`` and the last
+  qubit ``n - 1`` always survives.
+
+Hence ``depth=None`` (pool until one qubit is active) uses ``ceil(log2(n_qubits))`` levels and
+reads out qubit ``n_qubits - 1``. A ``depth`` larger than that maximum raises ``ValueError``.
+
+Weights
+-------
+A convolution block has three parameters ``(t0, t1, t2)`` and a pooling block two
+``(t0, t1)``. Each convolution repetition is its own layer with its own parameters. With
+``share_weights=True`` all blocks of a layer share one parameter set, so the ansatz has
+``L * (3 * conv_reps + 2)`` parameters for ``L`` levels (3 per convolution layer, 2 per pooling
+layer). With ``share_weights=False`` every block has its own parameters, giving
+``sum_l (3 * conv_reps * c(m_l) + 2 * floor(m_l / 2))`` parameters, where ``m_l`` is the number
+of active qubits at the start of level ``l`` and ``c(m) = m`` for ``m >= 3``, ``c(2) = 1``.
+
+All weights are elements of one :class:`~qiskit.circuit.ParameterVector` named
+``parameter_prefix``. Indices are allocated in circuit order: level by level; inside a level the
+convolution repetitions in order, then the pooling layer; inside a layer (unshared case) the
+blocks in application order (even pairs, odd pairs, wrap pair; pools in pair order); inside a
+block ``(t0, t1, t2)`` or ``(t0, t1)``. This order equals the sorted order of
+``circuit.parameters``.
+
+Redundant weights
+-----------------
+In a level with exactly two active qubits ``(a, b)`` (always the last level when
+``depth=None``), the ``rz(t0, a)`` of each convolution block commutes with everything that
+follows on ``a`` (``cx`` gates with ``a`` as control, and ``cx``-diagonal-``cx`` products, which
+are diagonal) until ``a`` is discarded by the pooling block, so **the first parameter of every
+convolution block in a two-qubit level never changes the readout** and its gradient is exactly
+zero. The parameter is kept so that the counts and the order above stay simple. (The pooling
+block has no such parameter: it applies no rotation to the source.)
+
+All-zero weights
+----------------
+With every weight equal to zero the convolution block is exactly a SWAP of its two qubits and
+the pooling block is ``rz(-pi/2)`` on the sink followed by ``cx(sink, source)`` and
+``cx(source, sink)``, which maps ``Z`` on the sink to ``Z`` on the source as it was before the
+block. The ansatz is then a Clifford circuit that maps each readout ``Z`` to ``Z`` on a single
+input qubit, so with the ``ry`` angle feature map the readout is the mean of ``cos`` of the
+angles on as many input qubits as there are readout qubits (for two qubits it is
+``cos(x[1])``). Zero weights are a valid but uninformative starting point; random initial
+weights are recommended.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from math import pi
+from numbers import Integral, Real
+from typing import Any
+
+from qiskit.circuit import Parameter, ParameterExpression, ParameterVector, QuantumCircuit
+from qiskit.quantum_info import SparsePauliOp
+
+__all__ = [
+    "angle_feature_map",
+    "build_qcnn",
+    "conv_block",
+    "get_ansatz",
+    "get_feature_map",
+    "pool_block",
+    "qcnn_ansatz",
+    "readout_observable",
+]
+
+_AXES = ("rx", "ry", "rz")
+
+
+# --------------------------------------------------------------------------------------------
+# validation helpers
+# --------------------------------------------------------------------------------------------
+
+
+def _check_int(value: object, name: str, minimum: int) -> int:
+    """Return ``value`` as an ``int`` after checking its type and lower bound."""
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__} {value!r}.")
+    result = int(value)
+    if result < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {result}.")
+    return result
+
+
+def _check_prefix(value: object, name: str) -> str:
+    """Return a validated, non-empty parameter-name prefix."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, got {type(value).__name__} {value!r}.")
+    if not value:
+        raise ValueError(f"{name} must be a non-empty string.")
+    return value
+
+
+def _check_axes(axes: object) -> tuple[str, ...]:
+    """Normalise ``axes`` to a non-empty tuple of rotation names."""
+    if isinstance(axes, str):
+        axes = (axes,)
+    if not isinstance(axes, Sequence):
+        raise TypeError(
+            f"axes must be a sequence of rotation names such as ('ry',), "
+            f"got {type(axes).__name__} {axes!r}."
+        )
+    if len(axes) == 0:
+        raise ValueError("axes must contain at least one rotation name, e.g. ('ry',).")
+    result = []
+    for axis in axes:
+        if not isinstance(axis, str):
+            raise TypeError(f"axes entries must be strings, got {type(axis).__name__} {axis!r}.")
+        if axis.lower() not in _AXES:
+            raise ValueError(f"Unknown rotation axis {axis!r}; allowed axes are {_AXES}.")
+        result.append(axis.lower())
+    return tuple(result)
+
+
+def _check_circuit(circuit: object) -> None:
+    if not isinstance(circuit, QuantumCircuit):
+        raise TypeError(f"circuit must be a QuantumCircuit, got {type(circuit).__name__}.")
+
+
+def _check_block_args(
+    circuit: Any,
+    params: Iterable[Any],
+    n_angles: int,
+    first: object,
+    second: object,
+    names: tuple[str, str],
+) -> tuple[list[Any], int, int]:
+    """Validate the arguments shared by :func:`conv_block` and :func:`pool_block`."""
+    _check_circuit(circuit)
+    if isinstance(params, str) or not isinstance(params, Iterable):
+        raise TypeError(
+            f"params must be a sequence of {n_angles} angles, got {type(params).__name__}."
+        )
+    angles = list(params)
+    if len(angles) != n_angles:
+        raise ValueError(f"params must contain exactly {n_angles} angles, got {len(angles)}.")
+    for angle in angles:
+        if isinstance(angle, bool) or not isinstance(angle, (ParameterExpression, Real)):
+            raise TypeError(
+                f"each angle must be a Parameter or a real number, got {type(angle).__name__}."
+            )
+    n = circuit.num_qubits
+    qubits = []
+    for value, name in zip((first, second), names, strict=True):
+        index = _check_int(value, name, 0)
+        if index >= n:
+            raise ValueError(f"{name}={index} is out of range for a circuit with {n} qubits.")
+        qubits.append(index)
+    if qubits[0] == qubits[1]:
+        raise ValueError(f"{names[0]} and {names[1]} must be different qubits, got {qubits[0]}.")
+    return angles, qubits[0], qubits[1]
+
+
+# --------------------------------------------------------------------------------------------
+# feature map
+# --------------------------------------------------------------------------------------------
+
+
+def angle_feature_map(
+    n_qubits: int,
+    n_features: int | None = None,
+    *,
+    axes: Sequence[str] = ("ry",),
+    parameter_prefix: str = "x",
+) -> QuantumCircuit:
+    """Angle-encoding feature map.
+
+    Feature ``j`` is encoded on qubit ``j % n_qubits`` by the rotation
+    ``axes[j // n_qubits]`` with angle ``x[j]``. When ``n_features < n_qubits`` the remaining
+    qubits repeat the features cyclically (qubit ``q`` encodes feature ``q % n_features`` with
+    ``axes[0]``), so every qubit carries data.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 1.
+    n_features : int or None, default=None
+        Number of features; ``None`` means ``n_qubits``. At most ``len(axes) * n_qubits``.
+    axes : sequence of {"rx", "ry", "rz"}, default=("ry",)
+        Rotation used for each block of ``n_qubits`` features. A single string is treated as a
+        one-element sequence. Note that an ``rz`` acting directly on ``|0>`` only adds a phase,
+        so ``"rz"`` is only useful after another axis, e.g. ``("ry", "rz")``.
+    parameter_prefix : str, default="x"
+        Name of the :class:`~qiskit.circuit.ParameterVector` holding the features.
+
+    Returns
+    -------
+    QuantumCircuit
+        Circuit whose parameters are exactly the ``n_features`` elements of the vector.
+
+    Raises
+    ------
+    TypeError
+        If an argument has the wrong type.
+    ValueError
+        If ``n_qubits < 1``, ``n_features < 1``, an axis is unknown, or there are more features
+        than ``len(axes) * n_qubits``.
+
+    Examples
+    --------
+    >>> qc = angle_feature_map(3, 2)
+    >>> [inst.operation.name for inst in qc.data]
+    ['ry', 'ry', 'ry']
+    >>> qc.num_parameters
+    2
+    """
+    n_qubits = _check_int(n_qubits, "n_qubits", 1)
+    n_features = n_qubits if n_features is None else _check_int(n_features, "n_features", 1)
+    axes = _check_axes(axes)
+    parameter_prefix = _check_prefix(parameter_prefix, "parameter_prefix")
+    capacity = len(axes) * n_qubits
+    if n_features > capacity:
+        raise ValueError(
+            f"n_features={n_features} is too many for n_qubits={n_qubits} with axes={axes} "
+            f"(capacity {capacity}); add rotation axes, e.g. axes=('ry', 'rz'), or use more "
+            "qubits."
+        )
+    features = ParameterVector(parameter_prefix, n_features)
+    circuit = QuantumCircuit(n_qubits, name="angle_feature_map")
+    if n_features < n_qubits:
+        for qubit in range(n_qubits):
+            getattr(circuit, axes[0])(features[qubit % n_features], qubit)
+    else:
+        for j in range(n_features):
+            getattr(circuit, axes[j // n_qubits])(features[j], j % n_qubits)
+    return circuit
+
+
+# --------------------------------------------------------------------------------------------
+# QCNN building blocks
+# --------------------------------------------------------------------------------------------
+
+
+def conv_block(circuit: QuantumCircuit, params: Iterable[Any], a: int, b: int) -> QuantumCircuit:
+    """Append the three-parameter two-qubit convolution block to ``circuit`` in place.
+
+    The gate sequence is ``rz(-pi/2, b); cx(b, a); rz(t0, a); ry(t1, b); cx(a, b);
+    ry(t2, b); cx(b, a); rz(pi/2, a)``. With ``t0 = t1 = t2 = 0`` it equals a SWAP of ``a`` and
+    ``b``.
+
+    Parameters
+    ----------
+    circuit : QuantumCircuit
+        Circuit to append to.
+    params : iterable of three Parameter or float
+        Angles ``(t0, t1, t2)``. Use bare parameters to keep the parameter-shift rule exact.
+    a, b : int
+        Distinct qubit indices.
+
+    Returns
+    -------
+    QuantumCircuit
+        ``circuit`` itself, for chaining.
+
+    Examples
+    --------
+    >>> from qiskit.circuit import ParameterVector, QuantumCircuit
+    >>> qc = conv_block(QuantumCircuit(2), ParameterVector("t", 3), 0, 1)
+    >>> qc.count_ops()["cx"]
+    3
+    """
+    (t0, t1, t2), a, b = _check_block_args(circuit, params, 3, a, b, ("a", "b"))
+    circuit.rz(-pi / 2, b)
+    circuit.cx(b, a)
+    circuit.rz(t0, a)
+    circuit.ry(t1, b)
+    circuit.cx(a, b)
+    circuit.ry(t2, b)
+    circuit.cx(b, a)
+    circuit.rz(pi / 2, a)
+    return circuit
+
+
+def pool_block(
+    circuit: QuantumCircuit, params: Iterable[Any], source: int, sink: int
+) -> QuantumCircuit:
+    """Append the two-parameter pooling block to ``circuit`` in place.
+
+    The gate sequence is ``rz(-pi/2, sink); cx(sink, source); ry(t0, sink); cx(source, sink);
+    ry(t1, sink)``. Afterwards only ``sink`` is meant to be used; the source is discarded.
+
+    Parameters
+    ----------
+    circuit : QuantumCircuit
+        Circuit to append to.
+    params : iterable of two Parameter or float
+        Angles ``(t0, t1)``.
+    source, sink : int
+        Distinct qubit indices; ``source`` is dropped, ``sink`` is kept.
+
+    Returns
+    -------
+    QuantumCircuit
+        ``circuit`` itself, for chaining.
+
+    Examples
+    --------
+    >>> from qiskit.circuit import ParameterVector, QuantumCircuit
+    >>> qc = pool_block(QuantumCircuit(2), ParameterVector("p", 2), 0, 1)
+    >>> len(qc.data)
+    5
+    """
+    (t0, t1), source, sink = _check_block_args(circuit, params, 2, source, sink, ("source", "sink"))
+    circuit.rz(-pi / 2, sink)
+    circuit.cx(sink, source)
+    circuit.ry(t0, sink)
+    circuit.cx(source, sink)
+    circuit.ry(t1, sink)
+    return circuit
+
+
+def _conv_pairs(active: Sequence[int]) -> list[tuple[int, int]]:
+    """Return the convolution pairs for one layer: even pairs, odd pairs, wrap pair."""
+    m = len(active)
+    pairs = [(active[i], active[i + 1]) for i in range(0, m - 1, 2)]
+    pairs += [(active[i], active[i + 1]) for i in range(1, m - 1, 2)]
+    if m > 2:
+        pairs.append((active[-1], active[0]))
+    return pairs
+
+
+def _pool_pairs(active: Sequence[int]) -> tuple[list[tuple[int, int]], list[int]]:
+    """Return the ``(source, sink)`` pairs and the active qubits that survive pooling."""
+    m = len(active)
+    pairs = [(active[i], active[i + 1]) for i in range(0, m - 1, 2)]
+    survivors = list(active[1::2])
+    if m % 2 == 1:
+        survivors.append(active[-1])
+    return pairs, survivors
+
+
+def _max_depth(n_qubits: int) -> int:
+    """Return the number of levels that pool ``n_qubits`` down to one: ``ceil(log2(n))``."""
+    levels, m = 0, n_qubits
+    while m > 1:
+        m = (m + 1) // 2
+        levels += 1
+    return levels
+
+
+def qcnn_ansatz(
+    n_qubits: int,
+    *,
+    depth: int | None = None,
+    conv_reps: int = 1,
+    share_weights: bool = True,
+    parameter_prefix: str = "w",
+) -> QuantumCircuit:
+    """Quantum convolutional neural network ansatz for any number of qubits.
+
+    See the module docstring for the exact layout, the parameter-count formula and the
+    parameter order.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 2.
+    depth : int or None, default=None
+        Number of levels (convolution layers plus one pooling layer each). ``None`` pools until
+        one qubit is active, which takes ``ceil(log2(n_qubits))`` levels; larger values raise.
+    conv_reps : int, default=1
+        Convolution layers per level, at least 1; each repetition has its own parameters.
+    share_weights : bool, default=True
+        If True, all blocks of one layer share one parameter set (3 for convolution, 2 for
+        pooling); otherwise each block has its own.
+    parameter_prefix : str, default="w"
+        Name of the weight :class:`~qiskit.circuit.ParameterVector`.
+
+    Returns
+    -------
+    QuantumCircuit
+        The ansatz. ``circuit.metadata`` holds ``"readout_qubits"`` (the active qubits after the
+        last level, ascending), ``"depth"``, ``"conv_reps"`` and ``"share_weights"``.
+
+    Raises
+    ------
+    TypeError
+        If an argument has the wrong type.
+    ValueError
+        If ``n_qubits < 2``, ``conv_reps < 1``, ``depth < 1`` or ``depth`` exceeds the maximum.
+
+    Examples
+    --------
+    >>> qc = qcnn_ansatz(4)
+    >>> qc.metadata["readout_qubits"], qc.num_parameters
+    ([3], 10)
+    >>> qcnn_ansatz(5, share_weights=False).num_parameters
+    35
+    """
+    n_qubits = _check_int(n_qubits, "n_qubits", 2)
+    conv_reps = _check_int(conv_reps, "conv_reps", 1)
+    if not isinstance(share_weights, bool):
+        raise TypeError(f"share_weights must be a bool, got {type(share_weights).__name__}.")
+    parameter_prefix = _check_prefix(parameter_prefix, "parameter_prefix")
+    max_depth = _max_depth(n_qubits)
+    if depth is None:
+        depth = max_depth
+    else:
+        depth = _check_int(depth, "depth", 1)
+        if depth > max_depth:
+            raise ValueError(
+                f"depth={depth} is larger than the maximum of {max_depth} for "
+                f"n_qubits={n_qubits} (each level halves the active qubits, rounding up); use "
+                "depth=None to pool down to a single qubit."
+            )
+
+    # Plan the layers first so that the parameter vector can be sized exactly.
+    layers: list[tuple[str, list[tuple[int, int]]]] = []
+    active = list(range(n_qubits))
+    for _ in range(depth):
+        conv = _conv_pairs(active)
+        layers.extend(("conv", conv) for _ in range(conv_reps))
+        pool, active = _pool_pairs(active)
+        layers.append(("pool", pool))
+
+    sizes = {"conv": 3, "pool": 2}
+    n_params = sum(sizes[kind] * (1 if share_weights else len(pairs)) for kind, pairs in layers)
+    weights = ParameterVector(parameter_prefix, n_params)
+    circuit = QuantumCircuit(n_qubits, name="qcnn_ansatz")
+    offset = 0
+    for kind, pairs in layers:
+        block = conv_block if kind == "conv" else pool_block
+        k = sizes[kind]
+        for first, second in pairs:
+            block(circuit, weights[offset : offset + k], first, second)
+            if not share_weights:
+                offset += k
+        if share_weights:
+            offset += k
+    circuit.metadata = {
+        "readout_qubits": sorted(active),
+        "depth": depth,
+        "conv_reps": conv_reps,
+        "share_weights": share_weights,
+    }
+    return circuit
+
+
+# --------------------------------------------------------------------------------------------
+# observables and composition
+# --------------------------------------------------------------------------------------------
+
+
+def readout_observable(n_qubits: int, qubits: Sequence[int]) -> SparsePauliOp:
+    """Mean of Pauli ``Z`` over ``qubits``.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Total number of qubits of the circuit, at least 1.
+    qubits : sequence of int
+        Distinct qubit indices in ``range(n_qubits)``; must not be empty.
+
+    Returns
+    -------
+    SparsePauliOp
+        ``(1 / k) * sum_q Z_q`` with ``k = len(qubits)``; its expectation lies in ``[-1, 1]``.
+
+    Examples
+    --------
+    >>> readout_observable(3, [2]).to_list()
+    [('ZII', (1+0j))]
+    """
+    n_qubits = _check_int(n_qubits, "n_qubits", 1)
+    given: object = qubits
+    if isinstance(given, str) or not isinstance(given, Sequence):
+        raise TypeError(f"qubits must be a sequence of ints, got {type(given).__name__}.")
+    if len(given) == 0:
+        raise ValueError("qubits must contain at least one qubit index.")
+    indices = [_check_int(q, "qubit index", 0) for q in given]
+    if max(indices) >= n_qubits:
+        raise ValueError(f"qubit index {max(indices)} is out of range for n_qubits={n_qubits}.")
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"qubits must be distinct, got {list(qubits)}.")
+    weight = 1.0 / len(indices)
+    return SparsePauliOp.from_sparse_list([("Z", [q], weight) for q in indices], n_qubits)
+
+
+def build_qcnn(
+    n_qubits: int,
+    n_features: int | None = None,
+    *,
+    axes: Sequence[str] = ("ry",),
+    depth: int | None = None,
+    conv_reps: int = 1,
+    share_weights: bool = True,
+    feature_prefix: str = "x",
+    weight_prefix: str = "w",
+) -> tuple[QuantumCircuit, ParameterVector, list[Parameter], SparsePauliOp]:
+    """Compose the angle feature map and the QCNN ansatz with its readout observable.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 2.
+    n_features : int or None, default=None
+        Number of features (``None`` means ``n_qubits``); see :func:`angle_feature_map`.
+    axes : sequence of str, default=("ry",)
+        Feature-map rotation axes.
+    depth, conv_reps, share_weights :
+        Passed to :func:`qcnn_ansatz`.
+    feature_prefix, weight_prefix : str, default="x", "w"
+        Distinct names of the feature and weight parameter vectors.
+
+    Returns
+    -------
+    circuit : QuantumCircuit
+        Feature map followed by the ansatz; its metadata is the ansatz metadata. Its parameters
+        are exactly the features and the weights.
+    features : ParameterVector
+        Feature parameters in feature order.
+    weights : list of Parameter
+        Weight parameters in the documented allocation order (``w[0], w[1], ...``).
+    observable : SparsePauliOp
+        Mean ``Z`` on ``circuit.metadata["readout_qubits"]``.
+
+    Examples
+    --------
+    >>> qc, x, w, obs = build_qcnn(4, 3)
+    >>> len(x), len(w), obs.num_qubits
+    (3, 10, 4)
+    """
+    feature_prefix = _check_prefix(feature_prefix, "feature_prefix")
+    weight_prefix = _check_prefix(weight_prefix, "weight_prefix")
+    if feature_prefix == weight_prefix:
+        raise ValueError(
+            f"feature_prefix and weight_prefix must differ, both are {feature_prefix!r}."
+        )
+    ansatz = qcnn_ansatz(
+        n_qubits,
+        depth=depth,
+        conv_reps=conv_reps,
+        share_weights=share_weights,
+        parameter_prefix=weight_prefix,
+    )
+    feature_map = angle_feature_map(
+        n_qubits, n_features, axes=axes, parameter_prefix=feature_prefix
+    )
+    features = feature_map.parameters[0].vector
+    weights = list(ansatz.parameters)
+    circuit = QuantumCircuit(n_qubits, name="qcnn")
+    circuit.compose(feature_map, inplace=True)
+    circuit.compose(ansatz, inplace=True)
+    circuit.metadata = dict(ansatz.metadata)
+    observable = readout_observable(n_qubits, circuit.metadata["readout_qubits"])
+    return circuit, features, weights, observable
+
+
+# --------------------------------------------------------------------------------------------
+# registries
+# --------------------------------------------------------------------------------------------
+
+_FEATURE_MAPS: dict[str, Callable[..., QuantumCircuit]] = {"angle": angle_feature_map}
+_ANSATZE: dict[str, Callable[..., QuantumCircuit]] = {"qcnn": qcnn_ansatz}
+
+
+def _resolve(
+    value: object, registry: dict[str, Callable[..., QuantumCircuit]], kind: str, signature: str
+) -> Callable[..., QuantumCircuit]:
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in registry:
+            return registry[key]
+        names = ", ".join(repr(name) for name in sorted(registry))
+        raise ValueError(
+            f"Unknown {kind} {value!r}. Available names: {names}; or pass a callable {signature}."
+        )
+    if callable(value):
+        return value
+    raise TypeError(f"{kind} must be a name or a callable {signature}, got {type(value).__name__}.")
+
+
+def get_feature_map(
+    name_or_callable: str | Callable[..., QuantumCircuit],
+) -> Callable[..., QuantumCircuit]:
+    """Resolve a feature-map name or callable.
+
+    Parameters
+    ----------
+    name_or_callable : str or callable
+        ``"angle"`` (case-insensitive) for :func:`angle_feature_map`, or a callable
+        ``(n_qubits, n_features) -> QuantumCircuit`` which is returned unchanged.
+
+    Returns
+    -------
+    callable
+        A feature-map factory.
+
+    Raises
+    ------
+    ValueError
+        For an unknown name.
+    TypeError
+        For anything that is neither a string nor callable.
+
+    Examples
+    --------
+    >>> get_feature_map("angle") is angle_feature_map
+    True
+    """
+    return _resolve(
+        name_or_callable,
+        _FEATURE_MAPS,
+        "feature map",
+        "(n_qubits, n_features) -> QuantumCircuit",
+    )
+
+
+def get_ansatz(
+    name_or_callable: str | Callable[..., QuantumCircuit],
+) -> Callable[..., QuantumCircuit]:
+    """Resolve an ansatz name or callable.
+
+    Parameters
+    ----------
+    name_or_callable : str or callable
+        ``"qcnn"`` (case-insensitive) for :func:`qcnn_ansatz`, or a callable
+        ``(n_qubits) -> QuantumCircuit`` which is returned unchanged.
+
+    Returns
+    -------
+    callable
+        An ansatz factory.
+
+    Raises
+    ------
+    ValueError
+        For an unknown name.
+    TypeError
+        For anything that is neither a string nor callable.
+
+    Examples
+    --------
+    >>> get_ansatz("QCNN") is qcnn_ansatz
+    True
+    """
+    return _resolve(name_or_callable, _ANSATZE, "ansatz", "(n_qubits) -> QuantumCircuit")
