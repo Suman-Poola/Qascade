@@ -36,6 +36,7 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import minimize
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin, _fit_context, clone
 from sklearn.model_selection import train_test_split
+from sklearn.tree import BaseDecisionTree
 from sklearn.utils._param_validation import HasMethods, Interval, RealNotInt, StrOptions
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
@@ -84,15 +85,48 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     Returns
     -------
     dict
-        Maps check names to the reason the check fails. Empty when every check passes.
+        Maps check names to the reason the check fails.
+
+    Notes
+    -----
+    ``check_non_transformer_estimators_n_iter`` expects every estimator with a ``max_iter``
+    parameter to report ``n_iter_``. Here ``max_iter`` is the optimiser budget of the default
+    QCNN weak learner, not an iteration limit of the booster, so an ``n_iter_`` would be
+    misleading; the number of fitted stages is ``n_estimators_``, as in scikit-learn's
+    ``GradientBoostingRegressor``.
+
+    ``check_sample_weight_equivalence_on_dense_data`` is excused for the regressor when the
+    weak learner is a decision tree. Pseudo-residuals are not integers, so the weighted and
+    the repeated fit accumulate the tree's split criterion with different rounding, and
+    splits that tie exactly on the training rows (common with 15 samples and 30 features)
+    are then broken differently. The trees agree on every training row but not on the
+    zero-weight rows that the check also predicts; a single ``DecisionTreeRegressor`` fitted
+    to the same non-integer targets fails the check in the same way. With a tie-free learner
+    such as ``Ridge`` the regressor passes it. The classifier is exposed to the same
+    tie-breaking but happens to pass on the check's fixed data, so it is not listed (the
+    checks treat an unexpected pass as a failure).
 
     Examples
     --------
     >>> from qascade.boosting import BoostedQCNNRegressor, expected_failed_checks
-    >>> isinstance(expected_failed_checks(BoostedQCNNRegressor()), dict)
-    True
+    >>> sorted(expected_failed_checks(BoostedQCNNRegressor()))
+    ['check_non_transformer_estimators_n_iter']
     """
-    return {}
+    failed = {
+        "check_non_transformer_estimators_n_iter": (
+            "max_iter configures the default QCNN weak learner's optimiser, not the booster; "
+            "the number of boosting stages is reported as n_estimators_."
+        )
+    }
+    tree_learner = isinstance(getattr(estimator, "weak_learner", None), BaseDecisionTree)
+    if tree_learner and not getattr(estimator, "_classification", False):
+        reason = (
+            "Tree weak learners break exact split ties by floating-point rounding, which "
+            "differs between weighted and repeated non-integer pseudo-residuals; the trees "
+            "then disagree on rows that were not in the fit."
+        )
+        failed["check_sample_weight_equivalence_on_dense_data"] = reason
+    return failed
 
 
 def _accumulate(
@@ -1287,7 +1321,8 @@ class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
         ndarray of shape (n_samples, n_classes)
             Columns follow ``classes_``.
         """
-        return self.loss_.predict_proba(self._raw_predict(X))
+        raw = self._raw_predict(X)  # checks that the model is fitted before using loss_
+        return self.loss_.predict_proba(raw)
 
     def predict_log_proba(self, X: ArrayLike) -> FloatArray:
         """Logarithm of the class probabilities, computed stably.
@@ -1301,7 +1336,8 @@ class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
         -------
         ndarray of shape (n_samples, n_classes)
         """
-        return self.loss_.predict_log_proba(self._raw_predict(X))
+        raw = self._raw_predict(X)
+        return self.loss_.predict_log_proba(raw)
 
     def staged_predict_proba(self, X: ArrayLike) -> Iterator[FloatArray]:
         """Class probabilities after each stage.
