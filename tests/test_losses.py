@@ -178,9 +178,11 @@ def test_init_values_closed_form():
 
 def test_init_clipped_for_degenerate_targets():
     c = LogLoss().init_raw_prediction(np.ones(5))
-    assert np.isfinite(c[0]) and c[0] > 30
+    assert np.isfinite(c[0])
+    assert c[0] > 30
     c = LogLoss().init_raw_prediction(np.zeros(5))
-    assert np.isfinite(c[0]) and c[0] < -30
+    assert np.isfinite(c[0])
+    assert c[0] < -30
     m = MultinomialLoss(3).init_raw_prediction(np.zeros(4))
     assert np.all(np.isfinite(m))
 
@@ -189,7 +191,8 @@ def test_multinomial_infers_n_classes():
     loss = MultinomialLoss()
     assert loss.n_classes is None
     loss.init_raw_prediction(np.array([0, 2, 1, 2]))
-    assert loss.n_classes == 3 and loss.n_outputs == 3
+    assert loss.n_classes == 3
+    assert loss.n_outputs == 3
     single = MultinomialLoss()
     single.init_raw_prediction(np.array([0, 0]))
     assert single.n_classes == 2
@@ -558,7 +561,7 @@ def test_get_loss():
         get_loss(LogLoss(), classification=False)
     with pytest.raises(ValueError, match="binary loss but y has 3 classes"):
         get_loss(LogLoss(), classification=True, n_classes=3)
-    with pytest.raises(TypeError, match="string or a qascade.losses.BaseLoss"):
+    with pytest.raises(TypeError, match=r"string or a qascade\.losses\.BaseLoss"):
         get_loss(3, classification=False)
 
 

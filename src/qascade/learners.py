@@ -1,0 +1,913 @@
+# mypy: allow-subclassing-any
+"""Scikit-learn regressors whose model is a parameterised quantum circuit.
+
+:class:`CircuitRegressor` wraps any circuit with feature and weight parameters;
+:class:`QCNNRegressor` builds a feature map and a quantum convolutional neural network (QCNN)
+from a few options. Both are ordinary scikit-learn regressors and serve as the default weak
+learners of :mod:`qascade.boosting`.
+
+Training
+--------
+For training rows ``x_i`` with targets ``y_i`` and weights ``s_i`` (rows with ``s_i = 0`` are
+dropped before anything else, so they cost no circuit executions):
+
+1. **Inputs.** With ``input_scaling="minmax"`` each feature is mapped affinely to ``[0, pi]``
+   using its minimum and maximum over the training rows (a constant feature maps to 0); the
+   scaled values are the feature-parameter angles. ``None`` uses the raw values as angles.
+2. **Target.** ``t_i = (y_i - mu) / scale`` with ``mu`` the weighted mean of ``y`` and
+   ``scale = max_i |y_i - mu|`` (1 if that is 0), so ``t`` lies in ``[-1, 1]`` like an
+   expectation value.
+3. **Weights.** The circuit weights ``w`` minimise the weighted mean squared error
+   ``sum_i s_i (<O>(x_i, w) - t_i)**2 / sum_i s_i`` with the chosen optimiser, on mini-batches
+   when ``batch_size`` is set. Gradient-based optimisers receive exact gradients from the engine
+   (adjoint method or parameter shift).
+4. **Readout.** With the trained weights, an affine readout ``a * <O> + b`` is fitted to ``y``
+   by weighted least squares (closed form). ``predict`` returns ``a * <O>(x, w) + b``.
+
+Backends
+--------
+``estimator=None`` uses the built-in exact :class:`~qascade.execution.StatevectorEngine`; a
+Qiskit ``BaseEstimatorV2`` (reference, Aer, IBM Runtime, ...) is wrapped in a
+:class:`~qascade.execution.PrimitiveEngine`; an :class:`~qascade.execution.ExpectationEngine`
+is used as is. :func:`sklearn.base.clone` and :func:`copy.deepcopy` share ``estimator`` and
+``pass_manager`` by reference (a backend connection is a shared resource); pickling drops them,
+and :meth:`CircuitRegressor.attach` re-attaches a backend after loading.
+
+Resource accounting
+-------------------
+``usage_`` counts every expectation value and gradient the fitted learner has requested, in
+hardware-equivalent circuit executions (see :class:`~qascade.execution.ResourceUsage`). It
+covers training, the readout fit and every later call of ``predict``, because on hardware each
+of those runs circuits.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable, Iterable, Sequence
+from numbers import Integral, Real
+from typing import Any, ClassVar, TypeVar, cast
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+from qiskit.circuit import Parameter, QuantumCircuit
+from qiskit.primitives import BaseEstimatorV2
+from qiskit.quantum_info import SparsePauliOp
+from sklearn.base import BaseEstimator, RegressorMixin, _fit_context, clone
+from sklearn.utils._param_validation import Interval, StrOptions
+from sklearn.utils.validation import (
+    _check_sample_weight,
+    check_is_fitted,
+    check_random_state,
+    validate_data,
+)
+
+from qascade.circuits import angle_feature_map, get_ansatz, get_feature_map, qcnn_ansatz
+from qascade.exceptions import NotSupportedError, QascadeError
+from qascade.execution import CompiledCircuit, ResourceUsage, resolve_engine
+from qascade.optimizers import BaseOptimizer, get_optimizer
+
+__all__ = ["CircuitRegressor", "QCNNRegressor"]
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.intp]
+
+#: Exclusive upper bound of the integer seed drawn from ``random_state`` for the optimiser and
+#: the mini-batches.
+_MAX_SEED = 2**31 - 1
+
+#: Readout outputs whose weighted variance is at most this are treated as constant: the readout
+#: slope is then 0 and the intercept is the weighted mean of ``y``.
+_MIN_OUTPUT_VARIANCE = 1e-12
+
+#: Parameters shared by reference by ``clone``/``deepcopy`` and dropped by pickling.
+_BACKEND_PARAMS = ("estimator", "pass_manager")
+
+_TRAINING_CONSTRAINTS: dict[str, Any] = {
+    "input_scaling": [None, StrOptions({"minmax"})],
+    "optimizer": [str, BaseOptimizer],
+    "max_iter": [Interval(Integral, 0, None, closed="left")],
+    "learning_rate": [Interval(Real, 0.0, None, closed="neither")],
+    "batch_size": [None, Interval(Integral, 1, None, closed="left")],
+    "initial_weights": [None, "array-like"],
+    "estimator": "no_validation",
+    "pass_manager": "no_validation",
+    "precision": [None, Interval(Real, 0.0, None, closed="left")],
+    "random_state": ["random_state"],
+}
+
+
+def _fit_context_typed(func: _F) -> _F:
+    """Typed wrapper of scikit-learn's (untyped) ``_fit_context`` decorator."""
+    return cast(_F, _fit_context(prefer_skip_nested_validation=True)(func))
+
+
+def _usage_delta(before: ResourceUsage, after: ResourceUsage) -> ResourceUsage:
+    """Return ``after - before`` field by field."""
+    old = before.as_dict()
+    return ResourceUsage(**{name: value - old[name] for name, value in after.as_dict().items()})
+
+
+def _check_parameters(value: object, name: str) -> tuple[Parameter, ...]:
+    """Return ``value`` as a tuple of distinct Qiskit parameters."""
+    if isinstance(value, (str, bytes, Parameter)):
+        raise TypeError(
+            f"{name} must be a sequence of qiskit.circuit.Parameter (e.g. a ParameterVector); "
+            f"got {type(value).__name__}."
+        )
+    try:
+        items: tuple[Any, ...] = tuple(cast(Iterable[Any], value))
+    except TypeError as exc:
+        raise TypeError(
+            f"{name} must be a sequence of qiskit.circuit.Parameter (e.g. a ParameterVector); "
+            f"got {type(value).__name__}."
+        ) from exc
+    for item in items:
+        if not isinstance(item, Parameter):
+            raise TypeError(
+                f"{name} must contain qiskit.circuit.Parameter objects only; got "
+                f"{type(item).__name__} {item!r}."
+            )
+    if len(set(items)) != len(items):
+        raise ValueError(f"{name} contains repeated parameters.")
+    return items
+
+
+def _default_observable(circuit: Any) -> SparsePauliOp:
+    """Mean ``Z`` on ``metadata["readout_qubits"]`` if present, else on every qubit."""
+    n_qubits = int(circuit.num_qubits)
+    metadata = circuit.metadata or {}
+    qubits = list(metadata.get("readout_qubits", range(n_qubits)))
+    weight = 1.0 / len(qubits)
+    return SparsePauliOp.from_sparse_list([("Z", [q], weight) for q in qubits], n_qubits)
+
+
+class _WeightedMSE:
+    """Weighted mean squared error between circuit outputs and targets, as a function of weights.
+
+    Holds the feature angles of the training rows and evaluates the loss (and its gradient with
+    respect to the weight columns) on the current mini-batch. :meth:`resample` draws the next
+    mini-batch; the learner calls it once per optimiser iteration, so the values an optimiser
+    compares within one iteration (for example SPSA's two perturbed points) use the same rows.
+
+    Parameters
+    ----------
+    compiled : CompiledCircuit
+        Compiled circuit whose columns are the feature parameters followed by the weights.
+    angles : ndarray of shape (n, n_feature_parameters)
+        Feature-parameter values of the training rows.
+    target : ndarray of shape (n,)
+        Standardised targets.
+    sample_weight : ndarray of shape (n,)
+        Positive row weights.
+    batch_size : int or None
+        Rows per mini-batch; ``None`` (or at least ``n``) uses every row.
+    rng : numpy.random.Generator
+        Source of the mini-batches.
+    """
+
+    def __init__(
+        self,
+        compiled: CompiledCircuit,
+        angles: FloatArray,
+        target: FloatArray,
+        sample_weight: FloatArray,
+        batch_size: int | None,
+        rng: np.random.Generator,
+    ) -> None:
+        self.compiled = compiled
+        self.angles = angles
+        self.target = target
+        self.sample_weight = sample_weight
+        n = angles.shape[0]
+        self.batch_size = None if batch_size is None or batch_size >= n else int(batch_size)
+        self.rng = rng
+        self.n_features = angles.shape[1]
+        self.wrt = list(range(self.n_features, compiled.num_parameters))
+        self.rows: IntArray = np.arange(n)
+        self.resample()
+
+    def resample(self) -> None:
+        """Draw the rows of the next mini-batch (a no-op for full-batch training)."""
+        if self.batch_size is not None:
+            n = self.angles.shape[0]
+            self.rows = np.sort(self.rng.choice(n, self.batch_size, replace=False))
+
+    def _values(self, weights: FloatArray) -> FloatArray:
+        rows = self.rows
+        values = np.empty((rows.size, self.compiled.num_parameters), dtype=np.float64)
+        values[:, : self.n_features] = self.angles[rows]
+        values[:, self.n_features :] = weights
+        return values
+
+    def value(self, weights: FloatArray) -> float:
+        """Return the loss on the current mini-batch."""
+        out = self.compiled.expectation(self._values(weights))
+        sw = self.sample_weight[self.rows]
+        residual = out - self.target[self.rows]
+        return float(np.dot(sw, residual * residual) / sw.sum())
+
+    def value_and_gradient(self, weights: FloatArray) -> tuple[float, FloatArray]:
+        """Return the loss on the current mini-batch and its gradient in the weights."""
+        out, jac = self.compiled.value_and_gradient(self._values(weights), self.wrt)
+        sw = self.sample_weight[self.rows]
+        residual = out - self.target[self.rows]
+        total = sw.sum()
+        value = float(np.dot(sw, residual * residual) / total)
+        gradient = (2.0 / total) * ((sw * residual) @ jac)
+        return value, np.asarray(gradient, dtype=np.float64)
+
+
+class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
+    """Training, prediction and backend handling shared by the circuit regressors (private).
+
+    Subclasses define ``__init__`` (parameters only) and :meth:`_build`, which returns the
+    circuit, its feature and weight parameters and the observable for a given number of
+    features.
+    """
+
+    # Fitted attributes, declared for the type checker only.
+    weights_: FloatArray
+    readout_: tuple[float, float]
+    n_iter_: int
+    loss_curve_: list[float]
+    usage_: ResourceUsage
+    n_features_in_: int
+    _input_offset: FloatArray
+    _input_scale: FloatArray | None
+    _circuit: Any
+    _observable: Any
+    _parameters: tuple[Parameter, ...]
+    _n_feature_parameters: int
+
+    #: Cache of the compiled circuit; never pickled.
+    _compiled: CompiledCircuit | None = None
+    #: Set on unpickled models whose backend was dropped; cleared by :meth:`attach`.
+    _backend_detached: bool = False
+
+    estimator: Any
+    pass_manager: Any
+    precision: float | None
+    input_scaling: str | None
+    optimizer: str | BaseOptimizer
+    max_iter: int
+    learning_rate: float
+    batch_size: int | None
+    initial_weights: ArrayLike | None
+    random_state: Any
+
+    _parameter_constraints: ClassVar[dict[str, Any]] = dict(_TRAINING_CONSTRAINTS)
+
+    # ------------------------------------------------------------------ to implement
+
+    def _build(
+        self, n_features: int
+    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+        """Return ``(circuit, feature_parameters, weight_parameters, observable)``."""
+        raise NotImplementedError
+
+    @property
+    def feature_capacity(self) -> int | None:
+        """Largest number of input features this learner can encode (``None``: no fixed limit).
+
+        :class:`~qascade.boosting.BoostedQCNNRegressor` and
+        :class:`~qascade.boosting.BoostedQCNNClassifier` use it to cap the random feature
+        subset of every stage.
+        """
+        raise NotImplementedError
+
+    # ------------------------------------------------------------------ sklearn protocol
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.input_tags.sparse = False
+        tags.input_tags.allow_nan = False
+        tags.target_tags.multi_output = False
+        tags.target_tags.single_output = True
+        return tags
+
+    def __sklearn_clone__(self) -> Any:
+        """Clone the parameters, sharing ``estimator`` and ``pass_manager`` by reference."""
+        params = self.get_params(deep=False)
+        new_params = {
+            name: value if name in _BACKEND_PARAMS else clone(value, safe=False)
+            for name, value in params.items()
+        }
+        new = type(self)(**new_params)
+        if hasattr(self, "_metadata_request"):
+            new._metadata_request = copy.deepcopy(self._metadata_request)
+        return new
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        new = type(self).__new__(type(self))
+        memo[id(self)] = new
+        for name, value in self.__dict__.items():
+            if name == "_compiled":
+                continue  # rebuilt on demand
+            new.__dict__[name] = value if name in _BACKEND_PARAMS else copy.deepcopy(value, memo)
+        return new
+
+    def __getstate__(self) -> dict[str, Any]:
+        state: dict[str, Any] = dict(super().__getstate__())
+        attached = any(state.get(name) is not None for name in _BACKEND_PARAMS)
+        for name in _BACKEND_PARAMS:
+            state[name] = None
+        state.pop("_compiled", None)
+        if attached and "weights_" in state:
+            state["_backend_detached"] = True
+        return state
+
+    def attach(self, estimator: Any = None, pass_manager: Any = None) -> Any:
+        """Attach an execution backend, for example after loading a pickled model.
+
+        Pickling drops ``estimator`` and ``pass_manager`` (a backend connection cannot be
+        saved). A fitted model that was trained with a backend refuses to predict after
+        loading until this method is called; ``attach()`` with no arguments selects the
+        built-in exact simulator.
+
+        Parameters
+        ----------
+        estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
+            The backend, as for the ``estimator`` parameter.
+        pass_manager : object with a ``run(circuit)`` method, optional
+            Transpilation for an Estimator primitive, as for the ``pass_manager`` parameter.
+
+        Returns
+        -------
+        self
+            The learner, for chaining.
+
+        Examples
+        --------
+        >>> import pickle
+        >>> import numpy as np
+        >>> X = np.linspace(0, 1, 20).reshape(-1, 1)
+        >>> model = QCNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, X[:, 0])
+        >>> restored = pickle.loads(pickle.dumps(model)).attach()
+        >>> bool(np.allclose(restored.predict(X), model.predict(X)))
+        True
+        """
+        self.estimator = estimator
+        self.pass_manager = pass_manager
+        self._compiled = None
+        self._backend_detached = False
+        return self
+
+    # ------------------------------------------------------------------ helpers
+
+    def _make_optimizer(self) -> BaseOptimizer | None:
+        """Return the optimiser to use, or None when ``max_iter == 0`` (no weight training)."""
+        if self.max_iter == 0:
+            return None
+        if isinstance(self.optimizer, BaseOptimizer):
+            return get_optimizer(self.optimizer)
+        key = self.optimizer.strip().lower()
+        learning_rate = self.learning_rate if key == "adam" else None
+        return get_optimizer(self.optimizer, max_iter=self.max_iter, learning_rate=learning_rate)
+
+    def _initial_weights(self, n_weights: int, rng: np.random.RandomState) -> FloatArray:
+        if self.initial_weights is None:
+            return np.asarray(rng.uniform(-np.pi, np.pi, size=n_weights), dtype=np.float64)
+        weights = np.array(self.initial_weights, dtype=np.float64)
+        if weights.shape != (n_weights,):
+            raise ValueError(
+                f"initial_weights must have shape ({n_weights},), one value per weight "
+                f"parameter; got shape {weights.shape}."
+            )
+        if not np.all(np.isfinite(weights)):
+            raise ValueError("initial_weights contains NaN or infinite values.")
+        return weights
+
+    def _scale_inputs(self, X: FloatArray) -> FloatArray:
+        if self._input_scale is None:
+            return X
+        return (X - self._input_offset) * self._input_scale
+
+    def _get_compiled(self) -> CompiledCircuit:
+        """Return the cached compiled circuit, recompiling after unpickling or deep copying."""
+        if self._compiled is None:
+            if self._backend_detached:
+                raise QascadeError(
+                    f"This {type(self).__name__} was saved with an execution backend, which is "
+                    "never stored. Call attach(estimator=...) to re-attach one, or attach() to "
+                    "use the built-in exact simulator."
+                )
+            primitive = isinstance(self.estimator, BaseEstimatorV2)
+            engine = resolve_engine(
+                self.estimator,
+                self.pass_manager if primitive else None,
+                self.precision if primitive else None,
+            )
+            self._compiled = engine.compile(self._circuit, self._observable, self._parameters)
+        return self._compiled
+
+    def _outputs(self, angles: FloatArray) -> FloatArray:
+        """Evaluate the circuit at the fitted weights for feature angles; update ``usage_``."""
+        compiled = self._get_compiled()
+        values = np.empty((angles.shape[0], compiled.num_parameters), dtype=np.float64)
+        values[:, : self._n_feature_parameters] = angles
+        values[:, self._n_feature_parameters :] = self.weights_
+        before = compiled.usage.copy()
+        out = compiled.expectation(values)
+        self.usage_ += _usage_delta(before, compiled.usage)
+        return out
+
+    # ------------------------------------------------------------------ fit / predict
+
+    @_fit_context_typed
+    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Any:
+        """Train the circuit weights and the affine readout.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Training inputs.
+        y : array-like of shape (n_samples,)
+            Targets.
+        sample_weight : array-like of shape (n_samples,), optional
+            Non-negative row weights; rows with weight 0 are ignored entirely (they cost no
+            circuit executions and do not affect the input scaling).
+
+        Returns
+        -------
+        self
+            The fitted learner.
+
+        Raises
+        ------
+        NotSupportedError
+            If a gradient-based optimiser is used with a circuit or engine that cannot provide
+            gradients (use ``optimizer="spsa"``), or the engine cannot run the circuit.
+        ValueError
+            For invalid inputs, a feature count the circuit cannot encode, or invalid
+            ``initial_weights``.
+        """
+        X_arr, y_arr = validate_data(self, X, y, dtype=np.float64, y_numeric=True)
+        sw = _check_sample_weight(sample_weight, X_arr, dtype=np.float64, ensure_non_negative=True)
+        if not sw.sum() > 0:  # pragma: no cover - scikit-learn usually rejects this first
+            raise ValueError("sample_weight must have a positive sum.")
+        keep = sw > 0
+        X_fit, y_fit, sw_fit = X_arr[keep], y_arr[keep], sw[keep]
+
+        # Inputs -> angles.
+        if self.input_scaling == "minmax":
+            low = X_fit.min(axis=0)
+            span = X_fit.max(axis=0) - low
+            safe_span = np.where(span > 0, span, 1.0)
+            self._input_offset = low
+            self._input_scale = np.where(span > 0, np.pi / safe_span, 0.0)
+        else:
+            self._input_offset = np.zeros(X_arr.shape[1])
+            self._input_scale = None
+        angles = self._scale_inputs(X_fit)
+
+        # Target standardisation.
+        mean = float(np.average(y_fit, weights=sw_fit))
+        scale = float(np.max(np.abs(y_fit - mean)))
+        if not scale > 0:
+            scale = 1.0
+        target = (y_fit - mean) / scale
+
+        # Circuit and engine.
+        circuit, features, weights, observable = self._build(X_arr.shape[1])
+        self._circuit = circuit
+        self._observable = observable
+        self._parameters = (*features, *weights)
+        self._n_feature_parameters = len(features)
+        self._backend_detached = False
+        engine = resolve_engine(self.estimator, self.pass_manager, self.precision)
+        compiled = engine.compile(circuit, observable, self._parameters)
+        self._compiled = compiled
+
+        optimizer = self._make_optimizer()
+        if optimizer is not None and optimizer.accepts_gradient and not compiled.supports_gradient:
+            raise NotSupportedError(
+                f"optimizer={self.optimizer!r} needs gradients, but this circuit cannot be "
+                f"differentiated by {type(engine).__name__} (it contains a gate that is not a "
+                "Pauli rotation with an angle affine in one parameter). Use optimizer='spsa' "
+                "(or 'cobyla'), or decompose the circuit into rx/ry/rz/cx gates."
+            )
+
+        rng = check_random_state(self.random_state)
+        w0 = self._initial_weights(len(weights), rng)
+        generator = np.random.default_rng(int(rng.randint(_MAX_SEED)))
+        objective = _WeightedMSE(compiled, angles, target, sw_fit, self.batch_size, generator)
+
+        if optimizer is None:
+            self.weights_ = w0
+            self.n_iter_ = 0
+            self.loss_curve_ = []
+        else:
+
+            def next_batch(iteration: int, x: FloatArray, value: float) -> None:
+                objective.resample()
+
+            result = optimizer.minimize(
+                objective.value,
+                w0,
+                value_and_gradient=(
+                    objective.value_and_gradient if optimizer.accepts_gradient else None
+                ),
+                rng=generator,
+                callback=next_batch if objective.batch_size is not None else None,
+            )
+            self.weights_ = np.asarray(result.x, dtype=np.float64)
+            self.n_iter_ = int(result.n_iter)
+            self.loss_curve_ = [float(v) for v in result.history]
+
+        # Closed-form weighted least-squares readout a * <O> + b.
+        self.usage_ = compiled.usage.copy()
+        outputs = self._outputs(angles)
+        out_mean = float(np.average(outputs, weights=sw_fit))
+        y_mean = float(np.average(y_fit, weights=sw_fit))
+        centred = outputs - out_mean
+        variance = float(np.average(centred * centred, weights=sw_fit))
+        if variance > _MIN_OUTPUT_VARIANCE:
+            slope = float(np.average(centred * (y_fit - y_mean), weights=sw_fit)) / variance
+        else:
+            slope = 0.0
+        self.readout_ = (slope, y_mean - slope * out_mean)
+        return self
+
+    def predict(self, X: ArrayLike) -> FloatArray:
+        """Predict ``a * <O>(x, weights_) + b`` for each row.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Inputs.
+
+        Returns
+        -------
+        ndarray of shape (n_samples,)
+            Predictions. The circuit evaluations are added to ``usage_``.
+        """
+        check_is_fitted(self)
+        X_arr = validate_data(self, X, reset=False, dtype=np.float64)
+        outputs = self._outputs(self._scale_inputs(X_arr))
+        slope, intercept = self.readout_
+        return np.asarray(slope * outputs + intercept, dtype=np.float64)
+
+
+class CircuitRegressor(_BaseCircuitRegressor):
+    """Regressor whose model is a user-supplied parameterised circuit.
+
+    The circuit's parameters are split into feature parameters (bound to the scaled inputs,
+    one per feature) and weight parameters (trained). See the module docstring for the
+    training procedure.
+
+    Parameters
+    ----------
+    circuit : qiskit.QuantumCircuit
+        The circuit, acting on the all-zero state. Every circuit parameter must be a feature
+        or a weight parameter.
+    feature_parameters : sequence of qiskit.circuit.Parameter
+        Parameters bound to the input features, in feature order; the training data must have
+        exactly this many features.
+    weight_parameters : sequence of qiskit.circuit.Parameter
+        Trainable parameters, in the order of ``weights_``.
+    observable : qiskit.quantum_info.SparsePauliOp, optional
+        Measured observable. Default: mean ``Z`` over ``circuit.metadata["readout_qubits"]``
+        if the circuit has that entry, otherwise over all qubits.
+    input_scaling : {"minmax"} or None, default="minmax"
+        ``"minmax"`` maps each feature to ``[0, pi]`` using the training rows (constant
+        features map to 0); ``None`` passes the values through as angles.
+    optimizer : str or BaseOptimizer, default="adam"
+        ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
+        :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
+        and used with its own settings (``max_iter`` and ``learning_rate`` then only matter
+        through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
+        differentiate; otherwise use ``"spsa"``.
+    max_iter : int, default=50
+        Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
+        readout is fitted, at the initial weights.
+    learning_rate : float, default=0.1
+        Step size of ``"adam"``. Ignored by the other named optimisers (SPSA calibrates its
+        gain; pass ``SPSA(learning_rate=...)`` to fix it).
+    batch_size : int or None, default=None
+        Rows per mini-batch, redrawn uniformly without replacement once per optimiser
+        iteration; ``None`` uses every row. Intended for Adam and SPSA.
+    initial_weights : array-like of shape (n_weights,), optional
+        Starting weights; by default drawn uniformly from ``[-pi, pi)`` using
+        ``random_state``.
+    estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
+        Execution backend: ``None`` is the built-in exact simulator, an Estimator V2 primitive
+        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is.
+        Shared by reference when cloned; never pickled.
+    pass_manager : object with a ``run(circuit)`` method, optional
+        Transpilation for an Estimator primitive (hardware needs ISA circuits). Shared by
+        reference when cloned; never pickled.
+    precision : float, optional
+        Run-level ``precision`` passed to an Estimator primitive.
+    random_state : int, RandomState instance or None, default=None
+        Seeds the initial weights, the optimiser and the mini-batches. With an int and an
+        exact engine, ``fit`` is deterministic.
+
+    Attributes
+    ----------
+    weights_ : ndarray of shape (n_weights,)
+        Trained circuit weights, in the order of the weight parameters.
+    readout_ : tuple of (float, float)
+        Slope ``a`` and intercept ``b`` of the affine readout.
+    n_iter_ : int
+        Optimiser iterations performed.
+    loss_curve_ : list of float
+        Training loss (standardised target, current mini-batch) per iteration.
+    usage_ : ResourceUsage
+        Circuit resources used by training, the readout fit and every later ``predict``.
+    n_features_in_ : int
+        Number of features seen during ``fit``.
+    feature_names_in_ : ndarray of shape (n_features_in_,)
+        Feature names, when ``X`` had string column names.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from qiskit.circuit import ParameterVector, QuantumCircuit
+    >>> x, w = ParameterVector("x", 1), ParameterVector("w", 2)
+    >>> qc = QuantumCircuit(1)
+    >>> _ = qc.ry(x[0], 0)
+    >>> _ = qc.ry(w[0], 0)
+    >>> _ = qc.rz(w[1], 0)
+    >>> X = np.linspace(-1, 1, 30).reshape(-1, 1)
+    >>> model = CircuitRegressor(qc, x, w, random_state=0).fit(X, np.sin(X[:, 0]))
+    >>> model.score(X, np.sin(X[:, 0])) > 0.9
+    True
+    """
+
+    _parameter_constraints: ClassVar[dict[str, Any]] = {
+        **_TRAINING_CONSTRAINTS,
+        "circuit": [QuantumCircuit],
+        "feature_parameters": "no_validation",
+        "weight_parameters": "no_validation",
+        "observable": "no_validation",
+    }
+
+    def __init__(
+        self,
+        circuit: Any,
+        feature_parameters: Sequence[Parameter],
+        weight_parameters: Sequence[Parameter],
+        observable: Any = None,
+        *,
+        input_scaling: str | None = "minmax",
+        optimizer: str | BaseOptimizer = "adam",
+        max_iter: int = 50,
+        learning_rate: float = 0.1,
+        batch_size: int | None = None,
+        initial_weights: ArrayLike | None = None,
+        estimator: Any = None,
+        pass_manager: Any = None,
+        precision: float | None = None,
+        random_state: Any = None,
+    ) -> None:
+        self.circuit = circuit
+        self.feature_parameters = feature_parameters
+        self.weight_parameters = weight_parameters
+        self.observable = observable
+        self.input_scaling = input_scaling
+        self.optimizer = optimizer
+        self.max_iter = max_iter
+        self.learning_rate = learning_rate
+        self.batch_size = batch_size
+        self.initial_weights = initial_weights
+        self.estimator = estimator
+        self.pass_manager = pass_manager
+        self.precision = precision
+        self.random_state = random_state
+
+    @property
+    def feature_capacity(self) -> int | None:
+        """Number of feature parameters: the learner encodes exactly this many features."""
+        return len(self.feature_parameters)
+
+    def _build(
+        self, n_features: int
+    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+        features = _check_parameters(self.feature_parameters, "feature_parameters")
+        weights = _check_parameters(self.weight_parameters, "weight_parameters")
+        if len(features) != n_features:
+            raise ValueError(
+                f"X has {n_features} features but the circuit has {len(features)} feature "
+                "parameters; they must match. Select features first, or use a circuit with one "
+                "feature parameter per feature."
+            )
+        common = set(features) & set(weights)
+        if common:
+            names = sorted(p.name for p in common)
+            raise ValueError(f"Parameters {names} are both feature and weight parameters.")
+        missing = set(self.circuit.parameters) - set(features) - set(weights)
+        if missing:
+            names = sorted(p.name for p in missing)
+            raise ValueError(
+                f"Circuit parameters {names} are neither feature nor weight parameters; list "
+                "them in feature_parameters or weight_parameters, or assign them first."
+            )
+        observable = (
+            _default_observable(self.circuit) if self.observable is None else self.observable
+        )
+        return self.circuit, features, weights, observable
+
+
+class QCNNRegressor(_BaseCircuitRegressor):
+    """Regressor whose model is a feature map followed by a QCNN (the default weak learner).
+
+    The circuit is built at ``fit`` time for the number of features in ``X``: by default
+    :func:`~qascade.circuits.angle_feature_map` (feature ``j`` as an ``ry`` angle on qubit
+    ``j``, features repeated cyclically when there are fewer features than qubits) followed by
+    :func:`~qascade.circuits.qcnn_ansatz`, measured with the mean ``Z`` of the readout qubits.
+    See the module docstring for the training procedure.
+
+    Parameters
+    ----------
+    n_qubits : int, default=4
+        Number of qubits.
+    depth : int or None, default=None
+        QCNN levels; ``None`` pools down to one qubit (see
+        :func:`~qascade.circuits.qcnn_ansatz`). Used by the ``"qcnn"`` ansatz only.
+    conv_reps : int, default=1
+        Convolution layers per level. Used by the ``"qcnn"`` ansatz only.
+    share_weights : bool, default=True
+        One parameter set per layer (True) or per block (False). Used by the ``"qcnn"``
+        ansatz only.
+    feature_map : "angle" or callable, default="angle"
+        A name, or a callable ``(n_qubits, n_features) -> QuantumCircuit`` whose parameters
+        are the features (their sorted order is the feature order, as for a
+        ``ParameterVector``).
+    ansatz : "qcnn" or callable, default="qcnn"
+        A name, or a callable ``(n_qubits) -> QuantumCircuit`` whose parameters are the
+        weights. Its parameter names must differ from the feature map's.
+    observable : qiskit.quantum_info.SparsePauliOp, optional
+        Measured observable. Default: mean ``Z`` over the ansatz's
+        ``metadata["readout_qubits"]`` if present, otherwise over all qubits.
+    input_scaling : {"minmax"} or None, default="minmax"
+        ``"minmax"`` maps each feature to ``[0, pi]`` using the training rows (constant
+        features map to 0); ``None`` passes the values through as angles.
+    optimizer : str or BaseOptimizer, default="adam"
+        ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
+        :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
+        and used with its own settings (``max_iter`` and ``learning_rate`` then only matter
+        through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
+        differentiate; otherwise use ``"spsa"``.
+    max_iter : int, default=50
+        Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
+        readout is fitted, at the initial weights.
+    learning_rate : float, default=0.1
+        Step size of ``"adam"``. Ignored by the other named optimisers (SPSA calibrates its
+        gain; pass ``SPSA(learning_rate=...)`` to fix it).
+    batch_size : int or None, default=None
+        Rows per mini-batch, redrawn uniformly without replacement once per optimiser
+        iteration; ``None`` uses every row. Intended for Adam and SPSA.
+    initial_weights : array-like of shape (n_weights,), optional
+        Starting weights; by default drawn uniformly from ``[-pi, pi)`` using
+        ``random_state``.
+    estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
+        Execution backend: ``None`` is the built-in exact simulator, an Estimator V2 primitive
+        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is.
+        Shared by reference when cloned; never pickled.
+    pass_manager : object with a ``run(circuit)`` method, optional
+        Transpilation for an Estimator primitive (hardware needs ISA circuits). Shared by
+        reference when cloned; never pickled.
+    precision : float, optional
+        Run-level ``precision`` passed to an Estimator primitive.
+    random_state : int, RandomState instance or None, default=None
+        Seeds the initial weights, the optimiser and the mini-batches. With an int and an
+        exact engine, ``fit`` is deterministic.
+
+    Attributes
+    ----------
+    weights_ : ndarray of shape (n_weights,)
+        Trained circuit weights, in the order of the weight parameters.
+    readout_ : tuple of (float, float)
+        Slope ``a`` and intercept ``b`` of the affine readout.
+    n_iter_ : int
+        Optimiser iterations performed.
+    loss_curve_ : list of float
+        Training loss (standardised target, current mini-batch) per iteration.
+    usage_ : ResourceUsage
+        Circuit resources used by training, the readout fit and every later ``predict``.
+    n_features_in_ : int
+        Number of features seen during ``fit``.
+    feature_names_in_ : ndarray of shape (n_features_in_,)
+        Feature names, when ``X`` had string column names.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> X = rng.uniform(-1, 1, size=(40, 2))
+    >>> y = np.sin(2 * X[:, 0]) + X[:, 1]
+    >>> model = QCNNRegressor(n_qubits=2, max_iter=30, random_state=0).fit(X, y)
+    >>> model.feature_capacity, model.weights_.shape
+    (2, (5,))
+    """
+
+    _parameter_constraints: ClassVar[dict[str, Any]] = {
+        **_TRAINING_CONSTRAINTS,
+        "n_qubits": [Interval(Integral, 1, None, closed="left")],
+        "depth": [None, Interval(Integral, 1, None, closed="left")],
+        "conv_reps": [Interval(Integral, 1, None, closed="left")],
+        "share_weights": ["boolean"],
+        "feature_map": [str, callable],
+        "ansatz": [str, callable],
+        "observable": "no_validation",
+    }
+
+    def __init__(
+        self,
+        n_qubits: int = 4,
+        *,
+        depth: int | None = None,
+        conv_reps: int = 1,
+        share_weights: bool = True,
+        feature_map: str | Callable[..., Any] = "angle",
+        ansatz: str | Callable[..., Any] = "qcnn",
+        observable: Any = None,
+        input_scaling: str | None = "minmax",
+        optimizer: str | BaseOptimizer = "adam",
+        max_iter: int = 50,
+        learning_rate: float = 0.1,
+        batch_size: int | None = None,
+        initial_weights: ArrayLike | None = None,
+        estimator: Any = None,
+        pass_manager: Any = None,
+        precision: float | None = None,
+        random_state: Any = None,
+    ) -> None:
+        self.n_qubits = n_qubits
+        self.depth = depth
+        self.conv_reps = conv_reps
+        self.share_weights = share_weights
+        self.feature_map = feature_map
+        self.ansatz = ansatz
+        self.observable = observable
+        self.input_scaling = input_scaling
+        self.optimizer = optimizer
+        self.max_iter = max_iter
+        self.learning_rate = learning_rate
+        self.batch_size = batch_size
+        self.initial_weights = initial_weights
+        self.estimator = estimator
+        self.pass_manager = pass_manager
+        self.precision = precision
+        self.random_state = random_state
+
+    @property
+    def feature_capacity(self) -> int | None:
+        """``n_qubits`` for the ``"angle"`` feature map; ``None`` (unknown) for a callable."""
+        if isinstance(self.feature_map, str):
+            return int(self.n_qubits)
+        return None
+
+    def _build(
+        self, n_features: int
+    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+        n_qubits = int(self.n_qubits)
+        make_map = get_feature_map(self.feature_map)
+        if make_map is angle_feature_map and n_features > n_qubits:
+            raise ValueError(
+                f"X has {n_features} features but the 'angle' feature map of a {n_qubits}-qubit "
+                f"QCNNRegressor encodes at most {n_qubits} (feature_capacity). Use more qubits, "
+                "select features first, or boost it with BoostedQCNNRegressor, which gives each "
+                "stage a random subset of at most feature_capacity features."
+            )
+        feature_map = make_map(n_qubits, n_features)
+        make_ansatz = get_ansatz(self.ansatz)
+        if make_ansatz is qcnn_ansatz:
+            ansatz = qcnn_ansatz(
+                n_qubits,
+                depth=self.depth,
+                conv_reps=self.conv_reps,
+                share_weights=bool(self.share_weights),
+            )
+        else:
+            ansatz = make_ansatz(n_qubits)
+        for name, part in (("feature_map", feature_map), ("ansatz", ansatz)):
+            if not isinstance(part, QuantumCircuit):
+                raise TypeError(f"{name} must return a QuantumCircuit; got {type(part).__name__}.")
+            if part.num_qubits != n_qubits:
+                raise ValueError(
+                    f"{name} returned a circuit on {part.num_qubits} qubits; expected "
+                    f"n_qubits={n_qubits}."
+                )
+        features = tuple(feature_map.parameters)
+        weights = tuple(ansatz.parameters)
+        if len(features) != n_features:
+            raise ValueError(
+                f"feature_map returned a circuit with {len(features)} parameters for "
+                f"{n_features} features; it must have exactly one parameter per feature."
+            )
+        clash = {p.name for p in features} & {p.name for p in weights}
+        if clash:
+            raise ValueError(
+                f"feature_map and ansatz share parameter names {sorted(clash)}; use distinct "
+                "names (e.g. prefixes 'x' and 'w')."
+            )
+        circuit = QuantumCircuit(n_qubits, name="qcnn_regressor")
+        circuit.compose(feature_map, inplace=True)
+        circuit.compose(ansatz, inplace=True)
+        circuit.metadata = dict(ansatz.metadata or {})
+        observable = _default_observable(ansatz) if self.observable is None else self.observable
+        return circuit, features, weights, observable
