@@ -4,8 +4,11 @@ Qascade needs Python 3.11 or newer. Its required dependencies are NumPy, SciPy, 
 joblib and Qiskit.
 
 ```bash
-pip install qascade
+pip install --pre qascade
 ```
+
+`--pre` is needed while the only release is a release candidate (`0.1.0rc1`); from 0.1.0 on,
+`pip install qascade` is enough.
 
 ## Optional extras
 

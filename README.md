@@ -7,14 +7,18 @@ with a learning rate. Estimators follow the scikit-learn API (`fit`, `predict`, 
 `clone`, pipelines, cross-validation) and run either on a built-in exact simulator or on any
 Qiskit Estimator V2 primitive.
 
-**Status:** v0.1 pre-release. The API may change before 1.0. Qascade is not on PyPI yet;
-until the first release, install it from source (below).
+The estimators are `QNNBoostRegressor` and `QNNBoostClassifier` (boosted quantum neural
+networks). Their default weak learner, `QNNRegressor`, is a small QCNN.
+
+**Status:** v0.1 pre-release. The API may change before 1.0.
 
 ## Installation
 
 ```bash
-pip install qascade
+pip install --pre qascade
 ```
+
+`--pre` is needed while the only release is a release candidate (`0.1.0rc1`).
 
 Optional extras:
 
@@ -90,8 +94,9 @@ print(model.n_circuit_executions_)
 
 ## Demo
 
-[`examples/demo.py`](https://github.com/Suman-Poola/Qascade/blob/main/examples/demo.py) compares boosted QCNNs with a classical stump learner and
-scikit-learn's gradient boosting on two-moons data and writes the figure below.
+[`examples/demo.py`](https://github.com/Suman-Poola/Qascade/blob/main/examples/demo.py)
+compares boosted QCNNs with a classical stump learner and scikit-learn's gradient boosting on
+two-moons data and writes the figure below.
 
 ![Decision boundaries of boosted QCNNs and classical controls on two-moons data](https://raw.githubusercontent.com/Suman-Poola/Qascade/main/examples/demo_decision_boundaries.png)
 

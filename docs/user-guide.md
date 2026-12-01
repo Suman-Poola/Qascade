@@ -305,8 +305,9 @@ print(np.allclose(short.decision_function(X), direct.decision_function(X)))
 
 The boosters follow scikit-learn conventions and are checked with `check_estimator`. A few
 checks cannot apply and are excused in `qascade.boosting.expected_failed_checks`: the
-sample-weight equivalence check for the regressor with a decision-tree weak learner (trees
-break exact split ties by rounding, which differs between weighted and repeated residuals), and
+sample-weight equivalence check for either booster with a decision-tree weak learner (trees
+break exact split ties by rounding, which differs between weighted and repeated residuals and
+between platforms), and
 `check_non_transformer_estimators_n_iter` (`max_iter` configures the default learner's
 optimiser, and the stage count is `n_estimators_`). See the [decision log](decisions.md) for
 details.

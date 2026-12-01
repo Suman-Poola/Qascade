@@ -6,6 +6,9 @@ pseudo-residuals of a loss function, and the stages are summed with a learning r
 follow the scikit-learn API and run on a built-in exact simulator or on any Qiskit Estimator V2
 primitive.
 
+The estimators are `QNNBoostRegressor` and `QNNBoostClassifier` (boosted quantum neural
+networks). Their default weak learner, `QNNRegressor`, is a small QCNN.
+
 !!! note "Status"
     Qascade is a v0.1 pre-release. The API may change before 1.0.
 
