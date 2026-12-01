@@ -6,13 +6,13 @@ import pytest
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
-from qascade.boosting import BoostedQCNNClassifier, BoostedQCNNRegressor, expected_failed_checks
+from qascade.boosting import QNNBoostClassifier, QNNBoostRegressor, expected_failed_checks
 
 ESTIMATORS = [
-    BoostedQCNNRegressor(
+    QNNBoostRegressor(
         weak_learner=DecisionTreeRegressor(max_depth=3), n_estimators=25, random_state=0
     ),
-    BoostedQCNNClassifier(
+    QNNBoostClassifier(
         weak_learner=DecisionTreeRegressor(max_depth=3), n_estimators=25, random_state=0
     ),
 ]

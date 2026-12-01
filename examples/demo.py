@@ -15,17 +15,17 @@ from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.tree import DecisionTreeRegressor
 
-from qascade import BoostedQCNNClassifier, load_model
+from qascade import QNNBoostClassifier, load_model
 
 X, y = make_moons(300, noise=0.2, random_state=0)
 X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=0)
 
 models = {
-    "Boosted 4-qubit QCNN": BoostedQCNNClassifier(n_estimators=12, random_state=0),
-    "Boosted 4-qubit QCNN, corrective": BoostedQCNNClassifier(
+    "Boosted 4-qubit QCNN": QNNBoostClassifier(n_estimators=12, random_state=0),
+    "Boosted 4-qubit QCNN, corrective": QNNBoostClassifier(
         n_estimators=12, corrective=True, random_state=0
     ),
-    "Same booster, stump learner": BoostedQCNNClassifier(
+    "Same booster, stump learner": QNNBoostClassifier(
         n_estimators=12, weak_learner=DecisionTreeRegressor(max_depth=1), random_state=0
     ),
     "scikit-learn GBM, stumps": GradientBoostingClassifier(

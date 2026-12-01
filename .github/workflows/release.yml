@@ -120,13 +120,13 @@ jobs:
           import sys
 
           import qascade
-          from qascade import BoostedQCNNClassifier
+          from qascade import QNNBoostClassifier
           from sklearn.datasets import make_moons
 
           print("qascade", qascade.__version__)
           assert qascade.__version__ == sys.argv[1], (qascade.__version__, sys.argv[1])
           X, y = make_moons(40, noise=0.2, random_state=0)
-          model = BoostedQCNNClassifier(n_estimators=2, max_iter=5, random_state=0).fit(X, y)
+          model = QNNBoostClassifier(n_estimators=2, max_iter=5, random_state=0).fit(X, y)
           print("training accuracy:", model.score(X, y))
           PY
       - name: Install from TestPyPI in a fresh venv (with retries) and run smoke test

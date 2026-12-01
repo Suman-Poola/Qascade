@@ -1,7 +1,7 @@
 # mypy: allow-subclassing-any
 """Gradient-boosted ensembles of small regressors, by default quantum convolutional networks.
 
-:class:`BoostedQCNNRegressor` and :class:`BoostedQCNNClassifier` implement Friedman-style
+:class:`QNNBoostRegressor` and :class:`QNNBoostClassifier` implement Friedman-style
 functional gradient boosting::
 
     F_0(x)  = argmin_c sum_i w_i L(y_i, c)
@@ -11,7 +11,7 @@ functional gradient boosting::
     F_m(x)  = F_{m-1}(x) + learning_rate * gamma_m * h_m(x)
 
 The weak learner is any scikit-learn regressor. With ``weak_learner=None`` a
-``qascade.learners.QCNNRegressor`` is built from the convenience parameters (``n_qubits`` to
+``qascade.learners.QNNRegressor`` is built from the convenience parameters (``n_qubits`` to
 ``precision``); a classical regressor such as ``DecisionTreeRegressor(max_depth=2)`` gives a
 like-for-like classical control under identical boosting logic.
 
@@ -48,14 +48,14 @@ from sklearn.utils.validation import (
 
 from qascade.losses import BaseLoss, SquaredError, get_loss
 
-__all__ = ["BoostedQCNNClassifier", "BoostedQCNNRegressor", "expected_failed_checks"]
+__all__ = ["QNNBoostClassifier", "QNNBoostRegressor", "expected_failed_checks"]
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.intp]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
-#: Spawn-key prefixes of the per-fit seed sequence (see ``_BaseBoostedQCNN`` Notes).
+#: Spawn-key prefixes of the per-fit seed sequence (see ``_BaseQNNBoost`` Notes).
 _STAGE_KEY = 0
 _SPLIT_KEY = 1
 _MAX_SEED = 2**31 - 1
@@ -73,14 +73,14 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     :func:`sklearn.utils.estimator_checks.check_estimator`::
 
         parametrize_with_checks(
-            [BoostedQCNNRegressor(weak_learner=DecisionTreeRegressor(max_depth=3))],
+            [QNNBoostRegressor(weak_learner=DecisionTreeRegressor(max_depth=3))],
             expected_failed_checks=expected_failed_checks,
         )
 
     Parameters
     ----------
     estimator : estimator instance
-        A :class:`BoostedQCNNRegressor` or :class:`BoostedQCNNClassifier`.
+        A :class:`QNNBoostRegressor` or :class:`QNNBoostClassifier`.
 
     Returns
     -------
@@ -108,8 +108,8 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
 
     Examples
     --------
-    >>> from qascade.boosting import BoostedQCNNRegressor, expected_failed_checks
-    >>> sorted(expected_failed_checks(BoostedQCNNRegressor()))
+    >>> from qascade.boosting import QNNBoostRegressor, expected_failed_checks
+    >>> sorted(expected_failed_checks(QNNBoostRegressor()))
     ['check_non_transformer_estimators_n_iter']
     """
     failed = {
@@ -202,7 +202,7 @@ _COMMON_CONSTRAINTS: dict[str, Any] = {
 }
 
 
-class _BaseBoostedQCNN(BaseEstimator):
+class _BaseQNNBoost(BaseEstimator):
     """Shared implementation of the boosted regressor and classifier (private).
 
     Notes
@@ -325,13 +325,13 @@ class _BaseBoostedQCNN(BaseEstimator):
     # ------------------------------------------------------------------ learners
 
     def _make_default_learner(self) -> Any:
-        """Build the default ``qascade.learners.QCNNRegressor`` (imported lazily)."""
+        """Build the default ``qascade.learners.QNNRegressor`` (imported lazily)."""
         try:
             module = importlib.import_module("qascade.learners")
-            qcnn_regressor = module.QCNNRegressor
+            qcnn_regressor = module.QNNRegressor
         except (ImportError, AttributeError) as exc:
             raise ImportError(
-                "weak_learner=None uses qascade.learners.QCNNRegressor, which could not be "
+                "weak_learner=None uses qascade.learners.QNNRegressor, which could not be "
                 f"imported ({exc}). Pass any scikit-learn regressor instead, for example "
                 "weak_learner=DecisionTreeRegressor(max_depth=2)."
             ) from exc
@@ -840,7 +840,7 @@ class _BaseBoostedQCNN(BaseEstimator):
         save_model(self, path)
 
 
-class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
+class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
     """Gradient-boosted regressor whose weak learners are small circuits (or any regressor).
 
     Parameters
@@ -862,7 +862,7 @@ class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
         both capped at ``feature_capacity``.
     weak_learner : regressor or None, default=None
         Any scikit-learn regressor, cloned for every stage. ``None`` builds a
-        ``qascade.learners.QCNNRegressor`` from the parameters ``n_qubits`` ... ``precision``,
+        ``qascade.learners.QNNRegressor`` from the parameters ``n_qubits`` ... ``precision``,
         which are ignored when a learner is given.
     n_qubits : int, default=4
         Qubits of the default QCNN learner.
@@ -954,7 +954,7 @@ class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
 
     See Also
     --------
-    BoostedQCNNClassifier : The classification counterpart.
+    QNNBoostClassifier : The classification counterpart.
     sklearn.ensemble.GradientBoostingRegressor : Boosting of decision trees.
 
     Notes
@@ -975,9 +975,9 @@ class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
 
     >>> from sklearn.datasets import make_regression
     >>> from sklearn.tree import DecisionTreeRegressor
-    >>> from qascade.boosting import BoostedQCNNRegressor
+    >>> from qascade.boosting import QNNBoostRegressor
     >>> X, y = make_regression(n_samples=200, n_features=4, noise=1.0, random_state=0)
-    >>> model = BoostedQCNNRegressor(
+    >>> model = QNNBoostRegressor(
     ...     weak_learner=DecisionTreeRegressor(max_depth=3), n_estimators=30, random_state=0
     ... ).fit(X, y)
     >>> model.n_estimators_
@@ -990,7 +990,7 @@ class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
         loss = get_loss(self.loss, classification=False)
         if loss.n_outputs != 1:
             raise ValueError(
-                f"BoostedQCNNRegressor needs a loss with one output column; {loss!r} has "
+                f"QNNBoostRegressor needs a loss with one output column; {loss!r} has "
                 f"{loss.n_outputs}."
             )
         return loss
@@ -1026,7 +1026,7 @@ class BoostedQCNNRegressor(RegressorMixin, _BaseBoostedQCNN):
             yield raw[:, 0]
 
 
-class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
+class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     """Gradient-boosted classifier whose weak learners are small circuits (or any regressor).
 
     Binary problems boost the log-odds with :class:`~qascade.losses.LogLoss` (one learner per
@@ -1053,7 +1053,7 @@ class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
         ``max(1, int(sqrt(n_features)))``; both capped at ``feature_capacity``.
     weak_learner : regressor or None, default=None
         Any scikit-learn *regressor* (it is fitted to pseudo-residuals), cloned for every
-        stage and class. ``None`` builds a ``qascade.learners.QCNNRegressor`` from the
+        stage and class. ``None`` builds a ``qascade.learners.QNNRegressor`` from the
         parameters ``n_qubits`` ... ``precision``, which are ignored when a learner is given.
     n_qubits : int, default=4
         Qubits of the default QCNN learner.
@@ -1147,13 +1147,13 @@ class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
 
     See Also
     --------
-    BoostedQCNNRegressor : The regression counterpart.
+    QNNBoostRegressor : The regression counterpart.
     sklearn.ensemble.GradientBoostingClassifier : Boosting of decision trees.
 
     Notes
     -----
     Seeding, caching and early stopping work as described for
-    :class:`BoostedQCNNRegressor`. Unlike scikit-learn's ``GradientBoostingClassifier``, the
+    :class:`QNNBoostRegressor`. Unlike scikit-learn's ``GradientBoostingClassifier``, the
     step of a stage is found by a line search along the learner's outputs, not by Newton
     updates of tree leaves, so results differ from it even with tree learners.
 
@@ -1164,9 +1164,9 @@ class BoostedQCNNClassifier(ClassifierMixin, _BaseBoostedQCNN):
 
     >>> from sklearn.datasets import make_moons
     >>> from sklearn.tree import DecisionTreeRegressor
-    >>> from qascade.boosting import BoostedQCNNClassifier
+    >>> from qascade.boosting import QNNBoostClassifier
     >>> X, y = make_moons(200, noise=0.2, random_state=0)
-    >>> clf = BoostedQCNNClassifier(
+    >>> clf = QNNBoostClassifier(
     ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=20, random_state=0
     ... ).fit(X, y)
     >>> clf.predict_proba(X[:2]).shape

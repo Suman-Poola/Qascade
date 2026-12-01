@@ -1122,7 +1122,7 @@ def get_loss(
             return _REGRESSION_LOSSES[name]()
         if name in _CLASSIFICATION_LOSSES:
             raise ValueError(
-                f"loss={name!r} is a classification loss; use BoostedQCNNClassifier, or one of "
+                f"loss={name!r} is a classification loss; use QNNBoostClassifier, or one of "
                 f"{sorted(_REGRESSION_LOSSES)} for regression."
             )
     valid = list(_CLASSIFICATION_LOSSES) if classification else sorted(_REGRESSION_LOSSES)

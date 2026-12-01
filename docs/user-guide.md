@@ -18,24 +18,24 @@ The default weak learner is a small QCNN. Because a circuit's expectation value 
 affine readout, and the line search rescales each stage.
 
 ```python
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from sklearn.datasets import make_regression
 
 X, y = make_regression(60, n_features=3, noise=0.1, random_state=0)
-reg = BoostedQCNNRegressor(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+reg = QNNBoostRegressor(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
 print(reg.n_estimators_, reg.score(X, y))
 ```
 
-`BoostedQCNNClassifier` handles binary problems with the logistic loss and multiclass problems
+`QNNBoostClassifier` handles binary problems with the logistic loss and multiclass problems
 with the multinomial loss (one learner per class per stage). It provides `predict_proba`,
 `decision_function` and the staged variants.
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 
 X, y = make_moons(100, noise=0.2, random_state=0)
-clf = BoostedQCNNClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+clf = QNNBoostClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
 print(clf.predict_proba(X[:3]))
 print([round(float((p == y).mean()), 2) for p in clf.staged_predict(X)])
 ```
@@ -49,13 +49,13 @@ the derivative of the loss with respect to the raw prediction.
 
 ```python
 import numpy as np
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from qascade.losses import CustomLoss
 from sklearn.datasets import make_regression
 
 X, y = make_regression(40, n_features=2, noise=0.1, random_state=0)
 quartic = CustomLoss(lambda y, f: (y - f) ** 4, lambda y, f: -4 * (y - f) ** 3, name="quartic")
-reg = BoostedQCNNRegressor(loss=quartic, n_estimators=3, max_iter=5, random_state=0).fit(X, y)
+reg = QNNBoostRegressor(loss=quartic, n_estimators=3, max_iter=5, random_state=0).fit(X, y)
 print(np.isfinite(reg.predict(X)).all())
 ```
 
@@ -70,7 +70,7 @@ iterations per learner.
 
 ### Quantum circuits
 
-Without a `weak_learner`, each stage trains a `QCNNRegressor` built from `n_qubits`, `depth`,
+Without a `weak_learner`, each stage trains a `QNNRegressor` built from `n_qubits`, `depth`,
 `conv_reps`, `share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`,
 `pass_manager` and `precision`. Features are scaled to [0, pi] using the training rows and
 encoded as rotation angles. Every qubit count of at least two works, not only powers of two.
@@ -82,12 +82,12 @@ gives a like-for-like classical control, and it lets you test a pipeline quickly
 circuit simulation. When `weak_learner` is given, the circuit-related parameters are ignored.
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 from sklearn.tree import DecisionTreeRegressor
 
 X, y = make_moons(100, noise=0.2, random_state=0)
-control = BoostedQCNNClassifier(
+control = QNNBoostClassifier(
     n_estimators=5, weak_learner=DecisionTreeRegressor(max_depth=1), random_state=0
 ).fit(X, y)
 print(control.score(X, y), control.n_circuit_executions_)
@@ -111,11 +111,11 @@ equally among the features it used, summed and normalised. For a more reliable m
 `sklearn.inspection.permutation_importance`.
 
 ```python
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from sklearn.datasets import make_regression
 
 X, y = make_regression(60, n_features=8, n_informative=2, noise=0.1, random_state=0)
-reg = BoostedQCNNRegressor(n_estimators=4, n_qubits=2, max_iter=5, random_state=0).fit(X, y)
+reg = QNNBoostRegressor(n_estimators=4, n_qubits=2, max_iter=5, random_state=0).fit(X, y)
 print(reg.feature_importances_.round(2))
 ```
 
@@ -134,12 +134,12 @@ further circuit executions. Only the stage weights change, not the circuit param
 Staged predictions remain exact.
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 
 X, y = make_moons(100, noise=0.2, random_state=0)
-plain = BoostedQCNNClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
-corr = BoostedQCNNClassifier(n_estimators=4, max_iter=10, corrective=True, random_state=0)
+plain = QNNBoostClassifier(n_estimators=4, max_iter=10, random_state=0).fit(X, y)
+corr = QNNBoostClassifier(n_estimators=4, max_iter=10, corrective=True, random_state=0)
 corr.fit(X, y)
 print(plain.n_circuit_executions_, corr.n_circuit_executions_)
 ```
@@ -159,11 +159,11 @@ Set `max_circuit_executions` to stop boosting before a stage starts once the tot
 budget. A budget of zero gives a zero-stage model that predicts the baseline.
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 
 X, y = make_moons(100, noise=0.2, random_state=0)
-model = BoostedQCNNClassifier(
+model = QNNBoostClassifier(
     n_estimators=20, max_iter=5, max_circuit_executions=50_000, random_state=0
 ).fit(X, y)
 print(model.n_estimators_, model.n_circuit_executions_)
@@ -182,11 +182,11 @@ Two engines sit behind one interface:
 
 ```python
 from qiskit.primitives import StatevectorEstimator
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from sklearn.datasets import make_regression
 
 X, y = make_regression(30, n_features=2, noise=0.1, random_state=0)
-reg = BoostedQCNNRegressor(
+reg = QNNBoostRegressor(
     n_estimators=2, n_qubits=2, max_iter=3, estimator=StatevectorEstimator(), random_state=0
 ).fit(X, y)
 print(reg.n_circuit_executions_)
@@ -202,13 +202,13 @@ primitive; passing them with `estimator=None` raises an error.
 from qiskit.primitives import StatevectorEstimator
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from sklearn.datasets import make_regression
 
 backend = GenericBackendV2(num_qubits=4, seed=0)
 pm = generate_preset_pass_manager(optimization_level=1, backend=backend)
 X, y = make_regression(20, n_features=2, noise=0.1, random_state=0)
-reg = BoostedQCNNRegressor(
+reg = QNNBoostRegressor(
     n_estimators=1,
     n_qubits=2,
     max_iter=2,
@@ -232,11 +232,11 @@ message.
 import tempfile
 from pathlib import Path
 
-from qascade import BoostedQCNNClassifier, load_model
+from qascade import QNNBoostClassifier, load_model
 from sklearn.datasets import make_moons
 
 X, y = make_moons(60, noise=0.2, random_state=0)
-model = BoostedQCNNClassifier(n_estimators=2, max_iter=3, random_state=0).fit(X, y)
+model = QNNBoostClassifier(n_estimators=2, max_iter=3, random_state=0).fit(X, y)
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "model.qascade"
@@ -263,12 +263,12 @@ Set `n_iter_no_change` to an integer to hold out `validation_fraction` of the tr
 `tol` for that many stages, and the model keeps the stages up to the best one.
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 from sklearn.tree import DecisionTreeRegressor
 
 X, y = make_moons(200, noise=0.3, random_state=0)
-model = BoostedQCNNClassifier(
+model = QNNBoostClassifier(
     n_estimators=50,
     weak_learner=DecisionTreeRegressor(max_depth=1),
     n_iter_no_change=3,
@@ -290,14 +290,14 @@ also depend on the backend's own randomness.
 
 ```python
 import numpy as np
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 
 X, y = make_moons(60, noise=0.2, random_state=0)
-short = BoostedQCNNClassifier(n_estimators=2, max_iter=3, warm_start=True, random_state=0)
+short = QNNBoostClassifier(n_estimators=2, max_iter=3, warm_start=True, random_state=0)
 short.fit(X, y)
 short.set_params(n_estimators=4).fit(X, y)
-direct = BoostedQCNNClassifier(n_estimators=4, max_iter=3, random_state=0).fit(X, y)
+direct = QNNBoostClassifier(n_estimators=4, max_iter=3, random_state=0).fit(X, y)
 print(np.allclose(short.decision_function(X), direct.decision_function(X)))
 ```
 

@@ -5,15 +5,15 @@
 ::: qascade.boosting
     options:
       members:
-        - BoostedQCNNRegressor
-        - BoostedQCNNClassifier
+        - QNNBoostRegressor
+        - QNNBoostClassifier
 
 ## Weak learners
 
 ::: qascade.learners
     options:
       members:
-        - QCNNRegressor
+        - QNNRegressor
         - CircuitRegressor
 
 ## Saving and loading

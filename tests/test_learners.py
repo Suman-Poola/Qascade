@@ -23,7 +23,7 @@ from qascade import learners
 from qascade.circuits import angle_feature_map, build_qcnn, qcnn_ansatz
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import StatevectorEngine
-from qascade.learners import CircuitRegressor, QCNNRegressor, _WeightedMSE
+from qascade.learners import CircuitRegressor, QNNRegressor, _WeightedMSE
 from qascade.optimizers import SPSA, Adam
 
 
@@ -81,7 +81,7 @@ def test_doctests() -> None:
 
 def test_fits_1d_regression_better_than_mean() -> None:
     X, y = data_1d()
-    model = QCNNRegressor(n_qubits=2, max_iter=40, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=40, random_state=0).fit(X, y)
     mse = float(np.mean((model.predict(X) - y) ** 2))
     assert mse < 0.2 * mse_of_mean(y)
     assert model.n_features_in_ == 1
@@ -95,7 +95,7 @@ def test_fits_1d_regression_better_than_mean() -> None:
 
 def test_fits_2d_regression_better_than_mean() -> None:
     X, y = data_2d()
-    model = QCNNRegressor(n_qubits=2, max_iter=40, random_state=1).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=40, random_state=1).fit(X, y)
     mse = float(np.mean((model.predict(X) - y) ** 2))
     assert mse < 0.5 * mse_of_mean(y)
 
@@ -111,7 +111,7 @@ def test_circuit_regressor_fits() -> None:
 def test_readout_is_weighted_least_squares() -> None:
     X, y = data_2d()
     sw = np.random.default_rng(3).uniform(0.5, 2.0, len(y))
-    model = QCNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, y, sample_weight=sw)
+    model = QNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, y, sample_weight=sw)
     a, b = model.readout_
     outputs = (model.predict(X) - b) / a
     design = np.column_stack([outputs, np.ones_like(outputs)]) * np.sqrt(sw)[:, None]
@@ -123,14 +123,14 @@ def test_constant_outputs_give_zero_slope() -> None:
     X = np.ones((10, 2))
     y = np.arange(10.0)
     sw = np.linspace(1.0, 2.0, 10)
-    model = QCNNRegressor(n_qubits=2, max_iter=2, random_state=0).fit(X, y, sample_weight=sw)
+    model = QNNRegressor(n_qubits=2, max_iter=2, random_state=0).fit(X, y, sample_weight=sw)
     assert model.readout_[0] == 0.0
     np.testing.assert_allclose(model.predict(X), np.average(y, weights=sw))
 
 
 def test_constant_target() -> None:
     X, _ = data_1d(10)
-    model = QCNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, np.full(10, 2.5))
+    model = QNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, np.full(10, 2.5))
     np.testing.assert_allclose(model.predict(X), 2.5)
 
 
@@ -163,7 +163,7 @@ def test_minmax_constant_feature_maps_to_zero() -> None:
 def test_max_iter_zero_uses_initial_weights() -> None:
     X, y = data_2d(12)
     w0 = np.linspace(-1.0, 1.0, 5)
-    model = QCNNRegressor(n_qubits=2, max_iter=0, initial_weights=w0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=0, initial_weights=w0).fit(X, y)
     np.testing.assert_array_equal(model.weights_, w0)
     assert model.n_iter_ == 0
     assert model.loss_curve_ == []
@@ -179,9 +179,9 @@ def test_max_iter_zero_uses_initial_weights() -> None:
 
 def test_deterministic_given_random_state() -> None:
     X, y = data_2d()
-    a = QCNNRegressor(n_qubits=2, max_iter=10, random_state=5).fit(X, y)
-    b = QCNNRegressor(n_qubits=2, max_iter=10, random_state=5).fit(X, y)
-    c = QCNNRegressor(n_qubits=2, max_iter=10, random_state=6).fit(X, y)
+    a = QNNRegressor(n_qubits=2, max_iter=10, random_state=5).fit(X, y)
+    b = QNNRegressor(n_qubits=2, max_iter=10, random_state=5).fit(X, y)
+    c = QNNRegressor(n_qubits=2, max_iter=10, random_state=6).fit(X, y)
     np.testing.assert_array_equal(a.weights_, b.weights_)
     np.testing.assert_array_equal(a.predict(X), b.predict(X))
     assert a.usage_ == b.usage_
@@ -192,8 +192,8 @@ def test_deterministic_given_random_state() -> None:
 
 def test_random_state_instance() -> None:
     X, y = data_2d(10)
-    a = QCNNRegressor(n_qubits=2, max_iter=2, random_state=np.random.RandomState(0)).fit(X, y)
-    b = QCNNRegressor(n_qubits=2, max_iter=2, random_state=np.random.RandomState(0)).fit(X, y)
+    a = QNNRegressor(n_qubits=2, max_iter=2, random_state=np.random.RandomState(0)).fit(X, y)
+    b = QNNRegressor(n_qubits=2, max_iter=2, random_state=np.random.RandomState(0)).fit(X, y)
     np.testing.assert_array_equal(a.weights_, b.weights_)
 
 
@@ -203,8 +203,8 @@ def test_zero_weight_rows_equal_removed_rows() -> None:
     X[:5] *= 10.0  # rows outside the range of the others: they must not affect the scaling
     sw = np.ones(30)
     sw[:5] = 0.0
-    weighted = QCNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X, y, sample_weight=sw)
-    removed = QCNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X[5:], y[5:])
+    weighted = QNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X, y, sample_weight=sw)
+    removed = QNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X[5:], y[5:])
     np.testing.assert_allclose(weighted.predict(X), removed.predict(X), rtol=1e-10, atol=1e-12)
     # Zero-weight rows cost no circuit executions.
     assert weighted.usage_.circuit_executions == removed.usage_.circuit_executions
@@ -213,9 +213,9 @@ def test_zero_weight_rows_equal_removed_rows() -> None:
 def test_integer_weights_equal_repeated_rows() -> None:
     X, y = data_2d(15)
     sw = np.random.default_rng(2).integers(1, 4, size=15).astype(float)
-    weighted = QCNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X, y, sample_weight=sw)
+    weighted = QNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(X, y, sample_weight=sw)
     reps = sw.astype(int)
-    repeated = QCNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(
+    repeated = QNNRegressor(n_qubits=2, max_iter=8, random_state=0).fit(
         np.repeat(X, reps, axis=0), np.repeat(y, reps)
     )
     np.testing.assert_allclose(weighted.predict(X), repeated.predict(X), rtol=1e-7, atol=1e-9)
@@ -226,11 +226,11 @@ def test_sample_weight_changes_the_fit() -> None:
     heavy = X[:, 0] > 0
     sw = np.where(heavy, 1.0, 1e-6)
     # Fixed circuit weights: the weighted readout is the least-squares fit on the heavy rows.
-    plain = QCNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y)
-    weighted = QCNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y, sample_weight=sw)
+    plain = QNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y)
+    weighted = QNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y, sample_weight=sw)
     assert weighted.readout_ != plain.readout_
     # The weights also steer the trained circuit weights.
-    trained = QCNNRegressor(n_qubits=2, max_iter=5, random_state=0)
+    trained = QNNRegressor(n_qubits=2, max_iter=5, random_state=0)
     trained_weighted = clone(trained).fit(X, y, sample_weight=sw)
     assert not np.allclose(trained_weighted.weights_, trained.fit(X, y).weights_)
     err_plain = np.mean((plain.predict(X[heavy]) - y[heavy]) ** 2)
@@ -241,18 +241,18 @@ def test_sample_weight_changes_the_fit() -> None:
 def test_all_zero_sample_weight_raises() -> None:
     X, y = data_1d(5)
     with pytest.raises(ValueError, match=r"non-zero|positive sum"):
-        QCNNRegressor(n_qubits=2, max_iter=1).fit(X, y, sample_weight=np.zeros(5))
+        QNNRegressor(n_qubits=2, max_iter=1).fit(X, y, sample_weight=np.zeros(5))
 
 
 def test_negative_sample_weight_raises() -> None:
     X, y = data_1d(5)
     with pytest.raises(ValueError, match=r"(?i)negative"):
-        QCNNRegressor(n_qubits=2, max_iter=1).fit(X, y, sample_weight=-np.ones(5))
+        QNNRegressor(n_qubits=2, max_iter=1).fit(X, y, sample_weight=-np.ones(5))
 
 
 def test_spsa_path() -> None:
     X, y = data_1d()
-    model = QCNNRegressor(n_qubits=2, optimizer="spsa", max_iter=60, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, optimizer="spsa", max_iter=60, random_state=0).fit(X, y)
     assert model.score(X, y) > 0.8
     assert model.n_iter_ == 60
     assert model.usage_.gradient_evaluations == 0
@@ -262,10 +262,10 @@ def test_spsa_path() -> None:
 
 def test_cobyla_and_lbfgs_paths() -> None:
     X, y = data_1d(20)
-    cobyla = QCNNRegressor(n_qubits=2, optimizer="cobyla", max_iter=30, random_state=0).fit(X, y)
+    cobyla = QNNRegressor(n_qubits=2, optimizer="cobyla", max_iter=30, random_state=0).fit(X, y)
     assert cobyla.usage_.gradient_evaluations == 0
     assert cobyla.score(X, y) > 0.5
-    lbfgs = QCNNRegressor(n_qubits=2, optimizer="lbfgs", max_iter=15, random_state=0).fit(X, y)
+    lbfgs = QNNRegressor(n_qubits=2, optimizer="lbfgs", max_iter=15, random_state=0).fit(X, y)
     assert lbfgs.usage_.gradient_evaluations > 0
     assert lbfgs.score(X, y) > 0.8
 
@@ -273,35 +273,35 @@ def test_cobyla_and_lbfgs_paths() -> None:
 def test_optimizer_instance_keeps_its_settings() -> None:
     X, y = data_1d(15)
     opt = Adam(max_iter=3, n_iter_no_change=None)
-    model = QCNNRegressor(n_qubits=2, optimizer=opt, max_iter=40, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, optimizer=opt, max_iter=40, random_state=0).fit(X, y)
     assert model.n_iter_ == 3
     assert opt.get_params()["max_iter"] == 3  # the instance itself is not modified
 
 
 def test_learning_rate_applies_to_adam() -> None:
     X, y = data_1d(15)
-    slow = QCNNRegressor(n_qubits=2, max_iter=3, learning_rate=1e-6, random_state=0).fit(X, y)
-    fast = QCNNRegressor(n_qubits=2, max_iter=3, learning_rate=0.3, random_state=0).fit(X, y)
+    slow = QNNRegressor(n_qubits=2, max_iter=3, learning_rate=1e-6, random_state=0).fit(X, y)
+    fast = QNNRegressor(n_qubits=2, max_iter=3, learning_rate=0.3, random_state=0).fit(X, y)
     assert np.max(np.abs(slow.weights_ - fast.weights_)) > 1e-3
-    initial = QCNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y).weights_
+    initial = QNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y).weights_
     np.testing.assert_allclose(slow.weights_, initial, atol=1e-4)
 
 
 def test_mini_batches() -> None:
     X, y = data_2d(40)
-    full = QCNNRegressor(n_qubits=2, max_iter=10, random_state=0).fit(X, y)
-    a = QCNNRegressor(n_qubits=2, max_iter=10, batch_size=8, random_state=0).fit(X, y)
-    b = QCNNRegressor(n_qubits=2, max_iter=10, batch_size=8, random_state=0).fit(X, y)
+    full = QNNRegressor(n_qubits=2, max_iter=10, random_state=0).fit(X, y)
+    a = QNNRegressor(n_qubits=2, max_iter=10, batch_size=8, random_state=0).fit(X, y)
+    b = QNNRegressor(n_qubits=2, max_iter=10, batch_size=8, random_state=0).fit(X, y)
     np.testing.assert_array_equal(a.weights_, b.weights_)
     assert a.usage_.circuit_executions < full.usage_.circuit_executions
     # batch_size at least the number of rows is full-batch training.
-    big = QCNNRegressor(n_qubits=2, max_iter=10, batch_size=100, random_state=0).fit(X, y)
+    big = QNNRegressor(n_qubits=2, max_iter=10, batch_size=100, random_state=0).fit(X, y)
     np.testing.assert_array_equal(big.weights_, full.weights_)
 
 
 def test_mini_batches_with_spsa() -> None:
     X, y = data_1d(30)
-    model = QCNNRegressor(
+    model = QNNRegressor(
         n_qubits=2, optimizer="spsa", max_iter=40, batch_size=10, random_state=0
     ).fit(X, y)
     assert np.all(np.isfinite(model.predict(X)))
@@ -362,8 +362,8 @@ def test_resample_draws_new_rows() -> None:
 def test_primitive_engine_matches_statevector_engine() -> None:
     X, y = data_2d(8)
     common = {"n_qubits": 2, "max_iter": 3, "random_state": 0}
-    sv = QCNNRegressor(**common).fit(X, y)
-    prim = QCNNRegressor(**common, estimator=StatevectorEstimator()).fit(X, y)
+    sv = QNNRegressor(**common).fit(X, y)
+    prim = QNNRegressor(**common, estimator=StatevectorEstimator()).fit(X, y)
     assert type(prim._compiled).__name__ == "PrimitiveCompiledCircuit"
     np.testing.assert_allclose(prim.weights_, sv.weights_, rtol=1e-8, atol=1e-10)
     np.testing.assert_allclose(prim.predict(X), sv.predict(X), rtol=1e-8, atol=1e-10)
@@ -373,31 +373,31 @@ def test_primitive_engine_matches_statevector_engine() -> None:
 def test_expectation_engine_used_as_is() -> None:
     X, y = data_1d(10)
     engine = StatevectorEngine(max_batch_size=3)
-    a = QCNNRegressor(n_qubits=2, max_iter=3, estimator=engine, random_state=0).fit(X, y)
-    b = QCNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, y)
+    a = QNNRegressor(n_qubits=2, max_iter=3, estimator=engine, random_state=0).fit(X, y)
+    b = QNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, y)
     np.testing.assert_allclose(a.predict(X), b.predict(X), atol=1e-12)
 
 
 def test_pass_manager_with_primitive() -> None:
     X, y = data_1d(6)
     pm = generate_preset_pass_manager(optimization_level=0, basis_gates=["rz", "ry", "cx", "rx"])
-    model = QCNNRegressor(
+    model = QNNRegressor(
         n_qubits=2, max_iter=2, estimator=StatevectorEstimator(), pass_manager=pm, random_state=0
     ).fit(X, y)
-    reference = QCNNRegressor(n_qubits=2, max_iter=2, random_state=0).fit(X, y)
+    reference = QNNRegressor(n_qubits=2, max_iter=2, random_state=0).fit(X, y)
     np.testing.assert_allclose(model.predict(X), reference.predict(X), atol=1e-8)
 
 
 def test_precision_without_primitive_raises() -> None:
     X, y = data_1d(5)
     with pytest.raises(ValueError, match="only apply to a Qiskit Estimator"):
-        QCNNRegressor(n_qubits=2, max_iter=1, precision=0.01).fit(X, y)
+        QNNRegressor(n_qubits=2, max_iter=1, precision=0.01).fit(X, y)
 
 
 def test_invalid_estimator_type_raises() -> None:
     X, y = data_1d(5)
     with pytest.raises(TypeError, match="estimator must be None"):
-        QCNNRegressor(n_qubits=2, max_iter=1, estimator="aer").fit(X, y)
+        QNNRegressor(n_qubits=2, max_iter=1, estimator="aer").fit(X, y)
 
 
 def test_gradient_unavailable_suggests_spsa() -> None:
@@ -421,7 +421,7 @@ def test_gradient_unavailable_suggests_spsa() -> None:
 
 def test_usage_counts_training_and_prediction() -> None:
     X, y = data_1d(10)
-    model = QCNNRegressor(n_qubits=2, max_iter=4, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=4, random_state=0).fit(X, y)
     after_fit = model.usage_.copy()
     assert after_fit.gradient_evaluations >= 4 * 10
     model.predict(X[:3])
@@ -437,7 +437,7 @@ def test_usage_counts_training_and_prediction() -> None:
 def test_clone_shares_backend_objects() -> None:
     estimator = StatevectorEstimator()
     pm = generate_preset_pass_manager(optimization_level=0, basis_gates=["rz", "ry", "cx"])
-    model = QCNNRegressor(n_qubits=2, estimator=estimator, pass_manager=pm, random_state=0)
+    model = QNNRegressor(n_qubits=2, estimator=estimator, pass_manager=pm, random_state=0)
     cloned = clone(model)
     assert cloned.estimator is estimator
     assert cloned.pass_manager is pm
@@ -451,7 +451,7 @@ def test_clone_shares_backend_objects() -> None:
 
 def test_clone_keeps_metadata_routing_requests() -> None:
     with config_context(enable_metadata_routing=True):
-        model = QCNNRegressor().set_fit_request(sample_weight=True)
+        model = QNNRegressor().set_fit_request(sample_weight=True)
         cloned = clone(model)
     assert cloned.get_metadata_routing().fit.requests["sample_weight"] is True
 
@@ -459,7 +459,7 @@ def test_clone_keeps_metadata_routing_requests() -> None:
 def test_deepcopy_shares_backend_and_still_predicts() -> None:
     estimator = StatevectorEstimator()
     X, y = data_1d(6)
-    model = QCNNRegressor(n_qubits=2, max_iter=2, estimator=estimator, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=2, estimator=estimator, random_state=0).fit(X, y)
     copied = copy.deepcopy(model)
     assert copied.estimator is estimator
     assert copied.weights_ is not model.weights_
@@ -468,7 +468,7 @@ def test_deepcopy_shares_backend_and_still_predicts() -> None:
 
 def test_pickle_round_trip_without_backend() -> None:
     X, y = data_2d(12)
-    model = QCNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=3, random_state=0).fit(X, y)
     restored = pickle.loads(pickle.dumps(model))
     np.testing.assert_array_equal(restored.predict(X), model.predict(X))
     assert restored.usage_.circuit_executions > 0
@@ -477,7 +477,7 @@ def test_pickle_round_trip_without_backend() -> None:
 def test_pickle_drops_backend_and_attach_restores() -> None:
     X, y = data_2d(12)
     estimator = StatevectorEstimator()
-    model = QCNNRegressor(
+    model = QNNRegressor(
         n_qubits=2, max_iter=3, estimator=estimator, precision=0.0, random_state=0
     ).fit(X, y)
     expected = model.predict(X)
@@ -498,7 +498,7 @@ def test_pickle_drops_backend_and_attach_restores() -> None:
 
 
 def test_pickle_unfitted_model_with_backend() -> None:
-    model = QCNNRegressor(n_qubits=2, estimator=StatevectorEstimator())
+    model = QNNRegressor(n_qubits=2, estimator=StatevectorEstimator())
     restored = pickle.loads(pickle.dumps(model))
     assert restored.estimator is None
     assert not restored._backend_detached
@@ -506,7 +506,7 @@ def test_pickle_unfitted_model_with_backend() -> None:
 
 def test_attach_returns_self_and_refit_clears_detached_state() -> None:
     X, y = data_1d(6)
-    model = QCNNRegressor(n_qubits=2, max_iter=1, estimator=StatevectorEngine(), random_state=0)
+    model = QNNRegressor(n_qubits=2, max_iter=1, estimator=StatevectorEngine(), random_state=0)
     restored = pickle.loads(pickle.dumps(model.fit(X, y)))
     assert restored._backend_detached
     restored.fit(X, y)  # a new fit needs no attach
@@ -520,24 +520,24 @@ def test_attach_returns_self_and_refit_clears_detached_state() -> None:
 
 
 def test_feature_capacity() -> None:
-    assert QCNNRegressor(n_qubits=3).feature_capacity == 3
-    assert QCNNRegressor(n_qubits=3, feature_map=reuploading_map).feature_capacity is None
+    assert QNNRegressor(n_qubits=3).feature_capacity == 3
+    assert QNNRegressor(n_qubits=3, feature_map=reuploading_map).feature_capacity is None
     qc, x, w = one_qubit_model()
     assert CircuitRegressor(qc, x, w).feature_capacity == 1
 
 
 def test_fewer_features_than_qubits() -> None:
     X, y = data_1d(12)
-    model = QCNNRegressor(n_qubits=3, max_iter=3, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=3, max_iter=3, random_state=0).fit(X, y)
     assert model.n_features_in_ == 1
     assert np.all(np.isfinite(model.predict(X)))
 
 
 def test_qcnn_options_change_the_circuit() -> None:
     X, y = data_2d(10)
-    unshared = QCNNRegressor(n_qubits=4, share_weights=False, max_iter=1, random_state=0)
+    unshared = QNNRegressor(n_qubits=4, share_weights=False, max_iter=1, random_state=0)
     assert unshared.fit(X, y).weights_.size == qcnn_ansatz(4, share_weights=False).num_parameters
-    deeper = QCNNRegressor(n_qubits=4, depth=1, conv_reps=2, max_iter=1, random_state=0)
+    deeper = QNNRegressor(n_qubits=4, depth=1, conv_reps=2, max_iter=1, random_state=0)
     assert deeper.fit(X, y).weights_.size == qcnn_ansatz(4, depth=1, conv_reps=2).num_parameters
     # depth=1 on 4 qubits leaves two readout qubits.
     assert deeper._observable == SparsePauliOp.from_sparse_list(
@@ -555,7 +555,7 @@ def test_custom_feature_map_and_ansatz() -> None:
         return qc
 
     X, y = data_2d(20)
-    model = QCNNRegressor(
+    model = QNNRegressor(
         n_qubits=2, feature_map=reuploading_map, ansatz=ansatz, max_iter=20, random_state=0
     )
     model.fit(np.column_stack([X, X[:, :1] ** 2]), y)
@@ -569,7 +569,7 @@ def test_custom_feature_map_and_ansatz() -> None:
 def test_custom_observable() -> None:
     X, y = data_1d(10)
     obs = SparsePauliOp("XZ")
-    model = QCNNRegressor(n_qubits=2, observable=obs, max_iter=2, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, observable=obs, max_iter=2, random_state=0).fit(X, y)
     assert model._observable is obs
 
 
@@ -587,7 +587,7 @@ def test_circuit_regressor_default_observable_uses_metadata() -> None:
 def test_too_many_features_for_angle_map() -> None:
     X = np.zeros((4, 3))
     with pytest.raises(ValueError, match="feature_capacity"):
-        QCNNRegressor(n_qubits=2, max_iter=1).fit(X, np.arange(4.0))
+        QNNRegressor(n_qubits=2, max_iter=1).fit(X, np.arange(4.0))
 
 
 def test_circuit_regressor_feature_count_mismatch() -> None:
@@ -616,15 +616,15 @@ def test_circuit_regressor_parameter_errors() -> None:
 def test_initial_weights_errors() -> None:
     X, y = data_1d(5)
     with pytest.raises(ValueError, match=r"shape \(5,\)"):
-        QCNNRegressor(n_qubits=2, initial_weights=np.zeros(3)).fit(X, y)
+        QNNRegressor(n_qubits=2, initial_weights=np.zeros(3)).fit(X, y)
     with pytest.raises(ValueError, match="NaN or infinite"):
-        QCNNRegressor(n_qubits=2, initial_weights=[0, 0, 0, np.nan, 0]).fit(X, y)
+        QNNRegressor(n_qubits=2, initial_weights=[0, 0, 0, np.nan, 0]).fit(X, y)
 
 
 def test_unknown_optimizer_name() -> None:
     X, y = data_1d(5)
     with pytest.raises(ValueError, match="Unknown optimizer"):
-        QCNNRegressor(n_qubits=2, optimizer="sgd").fit(X, y)
+        QNNRegressor(n_qubits=2, optimizer="sgd").fit(X, y)
 
 
 @pytest.mark.parametrize(
@@ -642,7 +642,7 @@ def test_unknown_optimizer_name() -> None:
 def test_invalid_parameters(params: dict[str, Any], match: str) -> None:
     X, y = data_1d(5)
     with pytest.raises(InvalidParameterError, match=match):
-        QCNNRegressor(n_qubits=2, **params).fit(X, y)
+        QNNRegressor(n_qubits=2, **params).fit(X, y)
 
 
 def test_bad_callables() -> None:
@@ -661,22 +661,22 @@ def test_bad_callables() -> None:
         return qcnn_ansatz(n_qubits, parameter_prefix="x")
 
     with pytest.raises(TypeError, match="feature_map must return a QuantumCircuit"):
-        QCNNRegressor(n_qubits=2, feature_map=not_a_circuit).fit(X, y)
+        QNNRegressor(n_qubits=2, feature_map=not_a_circuit).fit(X, y)
     with pytest.raises(ValueError, match="circuit on 3 qubits"):
-        QCNNRegressor(n_qubits=2, feature_map=wrong_width).fit(X, y)
+        QNNRegressor(n_qubits=2, feature_map=wrong_width).fit(X, y)
     with pytest.raises(ValueError, match="exactly one parameter per feature"):
-        QCNNRegressor(n_qubits=2, feature_map=too_many_parameters).fit(X, y)
+        QNNRegressor(n_qubits=2, feature_map=too_many_parameters).fit(X, y)
     with pytest.raises(ValueError, match="share parameter names"):
-        QCNNRegressor(n_qubits=2, ansatz=clashing_ansatz).fit(X, y)
+        QNNRegressor(n_qubits=2, ansatz=clashing_ansatz).fit(X, y)
 
 
 def test_predict_before_fit_and_wrong_width() -> None:
     from sklearn.exceptions import NotFittedError
 
     with pytest.raises(NotFittedError):
-        QCNNRegressor().predict(np.zeros((2, 2)))
+        QNNRegressor().predict(np.zeros((2, 2)))
     X, y = data_2d(8)
-    model = QCNNRegressor(n_qubits=2, max_iter=1, random_state=0).fit(X, y)
+    model = QNNRegressor(n_qubits=2, max_iter=1, random_state=0).fit(X, y)
     with pytest.raises(ValueError, match="features"):
         model.predict(np.zeros((2, 3)))
 
@@ -687,27 +687,27 @@ def test_predict_before_fit_and_wrong_width() -> None:
 
 
 def test_boosted_regressor_with_default_learner() -> None:
-    from qascade.boosting import BoostedQCNNRegressor
+    from qascade.boosting import QNNBoostRegressor
 
     rng = np.random.default_rng(0)
     X = rng.uniform(-1.0, 1.0, size=(40, 3))
     y = np.sin(2.0 * X[:, 0]) + 0.5 * X[:, 1] * X[:, 2]
-    model = BoostedQCNNRegressor(n_estimators=3, random_state=0).fit(X, y)
+    model = QNNBoostRegressor(n_estimators=3, random_state=0).fit(X, y)
     pred = model.predict(X)
     assert pred.shape == (40,)
     assert np.all(np.isfinite(pred))
     assert np.mean((pred - y) ** 2) < mse_of_mean(y)
     first = model.estimators_[0][0]
-    assert isinstance(first, QCNNRegressor)
+    assert isinstance(first, QNNRegressor)
     assert model.n_circuit_executions_ > 0
     assert model.usage_.circuit_executions == model.n_circuit_executions_
 
 
 def test_boosted_classifier_on_moons() -> None:
-    from qascade.boosting import BoostedQCNNClassifier
+    from qascade.boosting import QNNBoostClassifier
 
     X, y = make_moons(100, noise=0.1, random_state=0)
-    model = BoostedQCNNClassifier(n_estimators=5, max_iter=20, random_state=0).fit(X, y)
+    model = QNNBoostClassifier(n_estimators=5, max_iter=20, random_state=0).fit(X, y)
     assert model.score(X, y) > 0.75
     proba = model.predict_proba(X)
     np.testing.assert_allclose(proba.sum(axis=1), 1.0)
@@ -726,7 +726,7 @@ EXPECTED_FAILED_CHECKS = {
 
 
 @parametrize_with_checks(
-    [QCNNRegressor(n_qubits=2, max_iter=5, feature_map=reuploading_map, random_state=0)],
+    [QNNRegressor(n_qubits=2, max_iter=5, feature_map=reuploading_map, random_state=0)],
     expected_failed_checks=lambda est: EXPECTED_FAILED_CHECKS,
 )
 def test_sklearn_compatible_estimator(estimator: Any, check: Any) -> None:

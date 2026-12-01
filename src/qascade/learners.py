@@ -2,7 +2,7 @@
 """Scikit-learn regressors whose model is a parameterised quantum circuit.
 
 :class:`CircuitRegressor` wraps any circuit with feature and weight parameters;
-:class:`QCNNRegressor` builds a feature map and a quantum convolutional neural network (QCNN)
+:class:`QNNRegressor` builds a feature map and a quantum convolutional neural network (QCNN)
 from a few options. Both are ordinary scikit-learn regressors and serve as the default weak
 learners of :mod:`qascade.boosting`.
 
@@ -67,7 +67,7 @@ from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import CompiledCircuit, ResourceUsage, resolve_engine
 from qascade.optimizers import BaseOptimizer, get_optimizer
 
-__all__ = ["CircuitRegressor", "QCNNRegressor"]
+__all__ = ["CircuitRegressor", "QNNRegressor"]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -272,8 +272,8 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     def feature_capacity(self) -> int | None:
         """Largest number of input features this learner can encode (``None``: no fixed limit).
 
-        :class:`~qascade.boosting.BoostedQCNNRegressor` and
-        :class:`~qascade.boosting.BoostedQCNNClassifier` use it to cap the random feature
+        :class:`~qascade.boosting.QNNBoostRegressor` and
+        :class:`~qascade.boosting.QNNBoostClassifier` use it to cap the random feature
         subset of every stage.
         """
         raise NotImplementedError
@@ -344,7 +344,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         >>> import pickle
         >>> import numpy as np
         >>> X = np.linspace(0, 1, 20).reshape(-1, 1)
-        >>> model = QCNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, X[:, 0])
+        >>> model = QNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, X[:, 0])
         >>> restored = pickle.loads(pickle.dumps(model)).attach()
         >>> bool(np.allclose(restored.predict(X), model.predict(X)))
         True
@@ -711,7 +711,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
         return self.circuit, features, weights, observable
 
 
-class QCNNRegressor(_BaseCircuitRegressor):
+class QNNRegressor(_BaseCircuitRegressor):
     """Regressor whose model is a feature map followed by a QCNN (the default weak learner).
 
     The circuit is built at ``fit`` time for the number of features in ``X``: by default
@@ -799,7 +799,7 @@ class QCNNRegressor(_BaseCircuitRegressor):
     >>> rng = np.random.default_rng(0)
     >>> X = rng.uniform(-1, 1, size=(40, 2))
     >>> y = np.sin(2 * X[:, 0]) + X[:, 1]
-    >>> model = QCNNRegressor(n_qubits=2, max_iter=30, random_state=0).fit(X, y)
+    >>> model = QNNRegressor(n_qubits=2, max_iter=30, random_state=0).fit(X, y)
     >>> model.feature_capacity, model.weights_.shape
     (2, (5,))
     """
@@ -869,8 +869,8 @@ class QCNNRegressor(_BaseCircuitRegressor):
         if make_map is angle_feature_map and n_features > n_qubits:
             raise ValueError(
                 f"X has {n_features} features but the 'angle' feature map of a {n_qubits}-qubit "
-                f"QCNNRegressor encodes at most {n_qubits} (feature_capacity). Use more qubits, "
-                "select features first, or boost it with BoostedQCNNRegressor, which gives each "
+                f"QNNRegressor encodes at most {n_qubits} (feature_capacity). Use more qubits, "
+                "select features first, or boost it with QNNBoostRegressor, which gives each "
                 "stage a random subset of at most feature_capacity features."
             )
         feature_map = make_map(n_qubits, n_features)

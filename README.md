@@ -36,11 +36,11 @@ Qascade needs Python 3.11 or newer.
 ## Quickstart
 
 ```python
-from qascade import BoostedQCNNClassifier
+from qascade import QNNBoostClassifier
 from sklearn.datasets import make_moons
 
 X, y = make_moons(200, noise=0.2, random_state=0)
-model = BoostedQCNNClassifier(n_estimators=10, random_state=0).fit(X, y)
+model = QNNBoostClassifier(n_estimators=10, random_state=0).fit(X, y)
 print(model.score(X, y))
 ```
 
@@ -55,11 +55,11 @@ is used the same way.
 
 ```python
 from qiskit.primitives import StatevectorEstimator
-from qascade import BoostedQCNNRegressor
+from qascade import QNNBoostRegressor
 from sklearn.datasets import make_regression
 
 X, y = make_regression(30, n_features=2, noise=0.1, random_state=0)
-model = BoostedQCNNRegressor(
+model = QNNBoostRegressor(
     n_estimators=2,
     n_qubits=2,
     max_iter=3,
@@ -90,24 +90,24 @@ print(model.n_circuit_executions_)
 
 ## Demo
 
-[`examples/demo.py`](examples/demo.py) compares boosted QCNNs with a classical stump learner and
+[`examples/demo.py`](https://github.com/Suman-Poola/Qascade/blob/main/examples/demo.py) compares boosted QCNNs with a classical stump learner and
 scikit-learn's gradient boosting on two-moons data and writes the figure below.
 
-![Decision boundaries of boosted QCNNs and classical controls on two-moons data](examples/demo_decision_boundaries.png)
+![Decision boundaries of boosted QCNNs and classical controls on two-moons data](https://raw.githubusercontent.com/Suman-Poola/Qascade/main/examples/demo_decision_boundaries.png)
 
 This is a single small train/test split. It shows that the package runs end to end; it is not a
 benchmark. Qascade makes no claim of quantum advantage: the aim is a transparent, reproducible
 training method, with classical baselines alongside (see decision 8 in
-[DECISIONS.md](DECISIONS.md)).
+[DECISIONS.md](https://github.com/Suman-Poola/Qascade/blob/main/DECISIONS.md)).
 
 ## More information
 
-- [Documentation](https://qascade.readthedocs.io)
-- [Decision log](DECISIONS.md)
-- [Contributing](CONTRIBUTING.md)
-- [Citation](CITATION.cff)
-- [Changelog](CHANGELOG.md)
+- [Documentation](https://github.com/Suman-Poola/Qascade/tree/main/docs)
+- [Decision log](https://github.com/Suman-Poola/Qascade/blob/main/DECISIONS.md)
+- [Contributing](https://github.com/Suman-Poola/Qascade/blob/main/CONTRIBUTING.md)
+- [Citation](https://github.com/Suman-Poola/Qascade/blob/main/CITATION.cff)
+- [Changelog](https://github.com/Suman-Poola/Qascade/blob/main/CHANGELOG.md)
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/Suman-Poola/Qascade/blob/main/LICENSE).

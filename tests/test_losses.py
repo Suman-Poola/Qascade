@@ -551,7 +551,7 @@ def test_get_loss():
         get_loss("foo", classification=False)
     with pytest.raises(ValueError, match="Unknown classification loss 'foo'"):
         get_loss("foo", classification=True)
-    with pytest.raises(ValueError, match="is a classification loss; use BoostedQCNNClassifier"):
+    with pytest.raises(ValueError, match="is a classification loss; use QNNBoostClassifier"):
         get_loss("log_loss", classification=False)
     with pytest.raises(ValueError, match="is a regression loss"):
         get_loss("huber", classification=True)

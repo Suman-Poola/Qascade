@@ -74,7 +74,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/Suman-Poola/Qascade"
-Documentation = "https://qascade.readthedocs.io"
+Documentation = "https://github.com/Suman-Poola/Qascade/tree/main/docs"
 Repository = "https://github.com/Suman-Poola/Qascade"
 Issues = "https://github.com/Suman-Poola/Qascade/issues"
 Changelog = "https://github.com/Suman-Poola/Qascade/blob/main/CHANGELOG.md"

@@ -12,7 +12,7 @@ from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.utils import shuffle
 
-from qascade.boosting import BoostedQCNNClassifier, BoostedQCNNRegressor, expected_failed_checks
+from qascade.boosting import QNNBoostClassifier, QNNBoostRegressor, expected_failed_checks
 from qascade.execution import ResourceUsage
 
 
@@ -51,7 +51,7 @@ def _tree(depth=3):
 
 def test_matches_sklearn_gradient_boosting_on_squared_error(regression_data):
     X, y = regression_data
-    ours = BoostedQCNNRegressor(
+    ours = QNNBoostRegressor(
         weak_learner=_tree(), n_estimators=30, learning_rate=0.1, random_state=0
     ).fit(X, y)
     ref = GradientBoostingRegressor(
@@ -62,15 +62,15 @@ def test_matches_sklearn_gradient_boosting_on_squared_error(regression_data):
     np.testing.assert_allclose(ours.predict(X), ref.predict(X), rtol=1e-9, atol=1e-9)
     # scikit-learn's train_score_ is the full squared error; ours is the half squared error.
     np.testing.assert_allclose(2 * ours.train_score_, ref.train_score_, rtol=1e-9)
-    no_ls = BoostedQCNNRegressor(
+    no_ls = QNNBoostRegressor(
         weak_learner=_tree(), n_estimators=30, learning_rate=0.1, line_search=False
     ).fit(X, y)
     np.testing.assert_allclose(no_ls.predict(X), ref.predict(X), rtol=1e-9, atol=1e-9)
 
 
-@pytest.mark.parametrize("cls", [BoostedQCNNRegressor, BoostedQCNNClassifier])
+@pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
 def test_corrective_training_loss_never_increases(cls, regression_data, binary_data):
-    X, y = regression_data if cls is BoostedQCNNRegressor else binary_data
+    X, y = regression_data if cls is QNNBoostRegressor else binary_data
     kwargs = {"weak_learner": _tree(2), "n_estimators": 15, "learning_rate": 0.5, "random_state": 0}
     greedy = cls(**kwargs).fit(X, y)
     corrective = cls(corrective=True, corrective_l2=0.0, **kwargs).fit(X, y)
@@ -83,7 +83,7 @@ def test_corrective_training_loss_never_increases(cls, regression_data, binary_d
 
 def test_corrective_squared_error_is_least_squares(regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(2), n_estimators=8, corrective=True, corrective_l2=0.0, random_state=0
     ).fit(X, y)
     outputs = np.column_stack(
@@ -98,7 +98,7 @@ def test_corrective_squared_error_is_least_squares(regression_data):
 
 def test_early_stopping(regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(4),
         n_estimators=300,
         learning_rate=0.5,
@@ -111,13 +111,13 @@ def test_early_stopping(regression_data):
     # The model is truncated to the stage with the best validation loss.
     assert np.argmin(model.validation_score_) == model.n_estimators_ - 1
     assert len(model.estimators_) == model.estimator_weights_.shape[0] == model.n_estimators_
-    no_early = BoostedQCNNRegressor(weak_learner=_tree(), n_estimators=5).fit(X, y)
+    no_early = QNNBoostRegressor(weak_learner=_tree(), n_estimators=5).fit(X, y)
     assert no_early.validation_score_ is None
 
 
 def test_early_stopping_classifier_is_stratified(binary_data):
     X, y = binary_data
-    model = BoostedQCNNClassifier(
+    model = QNNBoostClassifier(
         weak_learner=_tree(), n_estimators=100, n_iter_no_change=2, random_state=0
     ).fit(X, y)
     assert 1 <= model.n_estimators_ <= 100
@@ -126,7 +126,7 @@ def test_early_stopping_classifier_is_stratified(binary_data):
 
 def test_max_circuit_executions(regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=CountingRegressor(cost=10),
         n_estimators=20,
         max_circuit_executions=35,
@@ -137,7 +137,7 @@ def test_max_circuit_executions(regression_data):
     assert model.n_circuit_executions_ == 40
     assert model.usage_ == ResourceUsage(expectation_evaluations=4, circuit_executions=40)
     # A zero budget leaves the constant initial model, which still predicts.
-    zero = BoostedQCNNRegressor(weak_learner=CountingRegressor(), max_circuit_executions=0)
+    zero = QNNBoostRegressor(weak_learner=CountingRegressor(), max_circuit_executions=0)
     zero.fit(X, y)
     assert zero.n_estimators_ == 0
     assert zero.usage_ is None
@@ -147,17 +147,17 @@ def test_max_circuit_executions(regression_data):
 
 def test_learner_without_usage_counts_as_zero(regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
-        weak_learner=_tree(), n_estimators=5, max_circuit_executions=1
-    ).fit(X, y)
+    model = QNNBoostRegressor(weak_learner=_tree(), n_estimators=5, max_circuit_executions=1).fit(
+        X, y
+    )
     assert model.n_estimators_ == 5
     assert model.n_circuit_executions_ == 0
     assert model.usage_ is None
 
 
-@pytest.mark.parametrize("cls", [BoostedQCNNRegressor, BoostedQCNNClassifier])
+@pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
 def test_warm_start_equals_single_fit(cls, regression_data, binary_data):
-    X, y = regression_data if cls is BoostedQCNNRegressor else binary_data
+    X, y = regression_data if cls is QNNBoostRegressor else binary_data
     kwargs = {"weak_learner": _tree(), "subsample": 0.7, "max_features": 2, "random_state": 3}
     single = cls(n_estimators=12, **kwargs).fit(X, y)
     warm = cls(n_estimators=5, warm_start=True, **kwargs).fit(X, y)
@@ -165,7 +165,7 @@ def test_warm_start_equals_single_fit(cls, regression_data, binary_data):
     warm.set_params(n_estimators=12).fit(X, y)
     assert warm.n_estimators_ == 12
     assert [list(f[0]) for f in warm.estimator_features_[:5]] == first
-    method = "predict" if cls is BoostedQCNNRegressor else "decision_function"
+    method = "predict" if cls is QNNBoostRegressor else "decision_function"
     np.testing.assert_array_equal(getattr(warm, method)(X), getattr(single, method)(X))
     np.testing.assert_array_equal(warm.train_score_, single.train_score_)
     np.testing.assert_array_equal(warm.oob_improvement_, single.oob_improvement_)
@@ -176,15 +176,15 @@ def test_warm_start_equals_single_fit(cls, regression_data, binary_data):
 def test_warm_start_with_corrective(regression_data):
     X, y = regression_data
     kwargs = {"weak_learner": _tree(2), "corrective": True, "random_state": 0}
-    single = BoostedQCNNRegressor(n_estimators=10, **kwargs).fit(X, y)
-    warm = BoostedQCNNRegressor(n_estimators=4, warm_start=True, **kwargs).fit(X, y)
+    single = QNNBoostRegressor(n_estimators=10, **kwargs).fit(X, y)
+    warm = QNNBoostRegressor(n_estimators=4, warm_start=True, **kwargs).fit(X, y)
     warm.set_params(n_estimators=10).fit(X, y)
     np.testing.assert_allclose(warm.predict(X), single.predict(X), rtol=1e-12, atol=1e-12)
 
 
 def test_max_features_subsets():
     X, y = make_regression(n_samples=100, n_features=9, random_state=0)
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(), n_estimators=15, max_features=3, random_state=0
     ).fit(X, y)
     subsets = {tuple(f[0]) for f in model.estimator_features_}
@@ -194,23 +194,23 @@ def test_max_features_subsets():
         assert np.all(np.diff(feats) > 0)
         assert feats.max() < 9
     for max_features, expected in [("sqrt", 3), (0.5, 4), (1.0, 9), (None, 9)]:
-        m = BoostedQCNNRegressor(weak_learner=_tree(), n_estimators=2, max_features=max_features)
+        m = QNNBoostRegressor(weak_learner=_tree(), n_estimators=2, max_features=max_features)
         assert {len(f[0]) for f in m.fit(X, y).estimator_features_} == {expected}
-    capped = BoostedQCNNRegressor(
+    capped = QNNBoostRegressor(
         weak_learner=CountingRegressor(feature_capacity=2), n_estimators=3
     ).fit(X, y)
     assert {len(f[0]) for f in capped.estimator_features_} == {2}
     with pytest.raises(ValueError, match="number of features"):
-        BoostedQCNNRegressor(weak_learner=_tree(), max_features=10).fit(X, y)
+        QNNBoostRegressor(weak_learner=_tree(), max_features=10).fit(X, y)
     with pytest.raises(ValueError, match="feature_capacity"):
-        BoostedQCNNRegressor(
-            weak_learner=CountingRegressor(feature_capacity=2), max_features=3
-        ).fit(X, y)
+        QNNBoostRegressor(weak_learner=CountingRegressor(feature_capacity=2), max_features=3).fit(
+            X, y
+        )
 
 
 def test_multiclass_features_drawn_per_class():
     X, y = load_iris(return_X_y=True)
-    model = BoostedQCNNClassifier(
+    model = QNNBoostClassifier(
         weak_learner=_tree(2), n_estimators=10, max_features=2, random_state=0
     ).fit(X, y)
     per_stage = [{tuple(f) for f in stage} for stage in model.estimator_features_]
@@ -220,7 +220,7 @@ def test_multiclass_features_drawn_per_class():
 @pytest.mark.parametrize("corrective", [False, True])
 def test_staged_predict_consistency(corrective, regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(2), n_estimators=10, corrective=corrective, random_state=0
     ).fit(X, y)
     staged = list(model.staged_predict(X))
@@ -234,7 +234,7 @@ def test_staged_predict_consistency(corrective, regression_data):
 @pytest.mark.parametrize("corrective", [False, True])
 def test_classifier_staged_methods(corrective, binary_data):
     X, y = binary_data
-    clf = BoostedQCNNClassifier(
+    clf = QNNBoostClassifier(
         weak_learner=_tree(2), n_estimators=8, corrective=corrective, random_state=0
     ).fit(X, y)
     staged_dec = list(clf.staged_decision_function(X))
@@ -250,7 +250,7 @@ def test_classifier_staged_methods(corrective, binary_data):
 def test_multiclass():
     X, y = load_iris(return_X_y=True)
     labels = np.array(["setosa", "versicolor", "virginica"])[y]
-    clf = BoostedQCNNClassifier(weak_learner=_tree(2), n_estimators=15, random_state=0)
+    clf = QNNBoostClassifier(weak_learner=_tree(2), n_estimators=15, random_state=0)
     clf.fit(X, labels)
     np.testing.assert_array_equal(clf.classes_, labels[[0, 50, 100]])
     assert all(len(stage) == 3 for stage in clf.estimators_)
@@ -269,7 +269,7 @@ def test_feature_importances(regression_data):
     rng = np.random.default_rng(0)
     X = rng.normal(size=(300, 5))
     y = 3 * X[:, 0] + 0.5 * X[:, 3] + 0.1 * rng.normal(size=300)
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(2), n_estimators=40, max_features=1, random_state=0
     ).fit(X, y)
     imp = model.feature_importances_
@@ -277,30 +277,30 @@ def test_feature_importances(regression_data):
     assert imp.sum() == pytest.approx(1.0)
     assert np.all(imp >= 0)
     assert np.argmax(imp) == 0
-    multi = BoostedQCNNClassifier(weak_learner=_tree(2), n_estimators=5, random_state=0)
+    multi = QNNBoostClassifier(weak_learner=_tree(2), n_estimators=5, random_state=0)
     assert multi.fit(*load_iris(return_X_y=True)).feature_importances_.sum() == pytest.approx(1.0)
 
 
 def test_subsample_records_oob_improvement(regression_data):
     X, y = regression_data
-    model = BoostedQCNNRegressor(
+    model = QNNBoostRegressor(
         weak_learner=_tree(), n_estimators=10, subsample=0.5, random_state=0
     ).fit(X, y)
     assert model.oob_improvement_.shape == (10,)
     assert model.oob_improvement_[0] > 0
-    full = BoostedQCNNRegressor(weak_learner=_tree(), n_estimators=3).fit(X, y)
+    full = QNNBoostRegressor(weak_learner=_tree(), n_estimators=3).fit(X, y)
     assert full.oob_improvement_ is None
 
 
 def test_reproducible_and_independent_of_n_jobs():
     X, y = load_iris(return_X_y=True)
     kwargs = {"weak_learner": _tree(2), "n_estimators": 6, "subsample": 0.8, "max_features": 2}
-    a = BoostedQCNNClassifier(random_state=7, **kwargs).fit(X, y)
-    b = BoostedQCNNClassifier(random_state=7, n_jobs=2, **kwargs).fit(X, y)
+    a = QNNBoostClassifier(random_state=7, **kwargs).fit(X, y)
+    b = QNNBoostClassifier(random_state=7, n_jobs=2, **kwargs).fit(X, y)
     np.testing.assert_array_equal(a.decision_function(X), b.decision_function(X))
 
 
-@pytest.mark.parametrize("cls", [BoostedQCNNRegressor, BoostedQCNNClassifier])
+@pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
 def test_sample_weight_equivalence_with_tie_free_learner(cls):
     # The check that expected_failed_checks excuses for tree learners holds for Ridge.
     rng = np.random.RandomState(42)
@@ -311,7 +311,7 @@ def test_sample_weight_equivalence_with_tie_free_learner(cls):
     repeated = cls(**kwargs).fit(X.repeat(sw, axis=0), y.repeat(sw))
     Xw, yw, sww = shuffle(X, y, sw, random_state=0)
     weighted = cls(**kwargs).fit(Xw, yw, sample_weight=sww)
-    method = "predict" if cls is BoostedQCNNRegressor else "predict_proba"
+    method = "predict" if cls is QNNBoostRegressor else "predict_proba"
     np.testing.assert_allclose(
         getattr(weighted, method)(X), getattr(repeated, method)(X), rtol=1e-7, atol=1e-9
     )
@@ -328,9 +328,9 @@ def test_sample_weight_requires_supporting_learner(regression_data):
         def predict(self, X):
             return np.full(X.shape[0], self.mean_)
 
-    BoostedQCNNRegressor(weak_learner=NoWeights(), n_estimators=2).fit(X, y, np.full(200, 2.0))
+    QNNBoostRegressor(weak_learner=NoWeights(), n_estimators=2).fit(X, y, np.full(200, 2.0))
     with pytest.raises(ValueError, match="sample_weight"):
-        BoostedQCNNRegressor(weak_learner=NoWeights()).fit(X, y, np.arange(200.0))
+        QNNBoostRegressor(weak_learner=NoWeights()).fit(X, y, np.arange(200.0))
 
 
 @pytest.mark.parametrize(
@@ -338,18 +338,18 @@ def test_sample_weight_requires_supporting_learner(regression_data):
 )
 def test_unfitted_classifier_raises_not_fitted(method):
     with pytest.raises(NotFittedError):
-        getattr(BoostedQCNNClassifier(weak_learner=_tree()), method)(np.zeros((2, 2)))
+        getattr(QNNBoostClassifier(weak_learner=_tree()), method)(np.zeros((2, 2)))
 
 
 def test_expected_failed_checks():
-    tree_booster = BoostedQCNNRegressor(weak_learner=_tree())
+    tree_booster = QNNBoostRegressor(weak_learner=_tree())
     assert "check_sample_weight_equivalence_on_dense_data" in expected_failed_checks(tree_booster)
     only_n_iter = {"check_non_transformer_estimators_n_iter"}
-    assert set(expected_failed_checks(BoostedQCNNRegressor(weak_learner=Ridge()))) == only_n_iter
-    tree_classifier = BoostedQCNNClassifier(weak_learner=_tree())
+    assert set(expected_failed_checks(QNNBoostRegressor(weak_learner=Ridge()))) == only_n_iter
+    tree_classifier = QNNBoostClassifier(weak_learner=_tree())
     tie_check = "check_sample_weight_equivalence_on_dense_data"
     assert tie_check in expected_failed_checks(tree_classifier)
-    assert set(expected_failed_checks(BoostedQCNNClassifier(weak_learner=Ridge()))) == only_n_iter
+    assert set(expected_failed_checks(QNNBoostClassifier(weak_learner=Ridge()))) == only_n_iter
     assert not hasattr(
-        BoostedQCNNRegressor(weak_learner=_tree()).fit([[0.0], [1.0]], [0, 1]), "n_iter_"
+        QNNBoostRegressor(weak_learner=_tree()).fit([[0.0], [1.0]], [0, 1]), "n_iter_"
     )

@@ -15,7 +15,7 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.tree import DecisionTreeRegressor
 
 import qascade.serialization as ser
-from qascade.boosting import BoostedQCNNClassifier, BoostedQCNNRegressor
+from qascade.boosting import QNNBoostClassifier, QNNBoostRegressor
 from qascade.exceptions import QascadeError
 from qascade.serialization import FORMAT_VERSION, load_model, save_model
 
@@ -28,9 +28,9 @@ def data() -> tuple[Any, Any, Any]:
     return X, y, (y > np.median(y)).astype(int)
 
 
-def _regressor(data: Any) -> BoostedQCNNRegressor:
+def _regressor(data: Any) -> QNNBoostRegressor:
     X, y, _ = data
-    return BoostedQCNNRegressor(
+    return QNNBoostRegressor(
         weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=5, random_state=0
     ).fit(X, y)
 
@@ -40,13 +40,13 @@ def test_regressor_roundtrip(tmp_path: Path, data: Any) -> None:
     path = tmp_path / "m.qascade"
     save_model(model, path)
     loaded = load_model(path)
-    assert isinstance(loaded, BoostedQCNNRegressor)
+    assert isinstance(loaded, QNNBoostRegressor)
     np.testing.assert_array_equal(loaded.predict(data[0]), model.predict(data[0]))
 
 
 def test_classifier_roundtrip_via_method(tmp_path: Path, data: Any) -> None:
     X, _, c = data
-    model = BoostedQCNNClassifier(
+    model = QNNBoostClassifier(
         weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=5, random_state=0
     ).fit(X, c)
     path = tmp_path / "c.zip"
@@ -63,7 +63,7 @@ def test_manifest(tmp_path: Path, data: Any) -> None:
         assert set(z.namelist()) == {"manifest.json", "model.joblib"}
         manifest = json.loads(z.read("manifest.json"))
     assert manifest["format_version"] == FORMAT_VERSION
-    assert manifest["class"] == "qascade.boosting.BoostedQCNNRegressor"
+    assert manifest["class"] == "qascade.boosting.QNNBoostRegressor"
     assert set(manifest["versions"]) == {"qascade", "qiskit", "scikit-learn", "numpy", "python"}
     assert manifest["versions"]["qascade"] == ser.__version__
     assert manifest["params"]["n_estimators"] == 5
@@ -179,7 +179,7 @@ class _Unpicklable:
 
 def test_reattach_to_booster_and_learners(tmp_path: Path, data: Any) -> None:
     X, y, _ = data
-    model = BoostedQCNNRegressor(weak_learner=_Dummy(), n_estimators=3, random_state=0).fit(X, y)
+    model = QNNBoostRegressor(weak_learner=_Dummy(), n_estimators=3, random_state=0).fit(X, y)
     path = tmp_path / "m.zip"
     save_model(model, path)
     eng, pm = object(), object()
