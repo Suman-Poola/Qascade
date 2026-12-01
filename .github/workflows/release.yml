@@ -1,11 +1,11 @@
 name: Release
 
-# Publishing uses PyPI/TestPyPI Trusted Publishing (OIDC). No API tokens are stored.
+# Publishing uses PyPI Trusted Publishing (OIDC). No API tokens are stored.
 # One-time setup (maintainer):
-#   - On pypi.org and test.pypi.org, add a (pending) trusted publisher for project "qascade":
-#     owner Suman-Poola, repository Qascade, workflow release.yml,
-#     environment "pypi" (PyPI) and "testpypi" (TestPyPI).
-#   - In GitHub, create the environments "testpypi" and "pypi" (see the warning on publish-pypi).
+#   - On pypi.org, add a (pending) trusted publisher for project "qascade":
+#     owner Suman-Poola, repository Qascade, workflow release.yml, environment "pypi".
+#   - In GitHub, create the environment "pypi" (see the warning on publish-pypi).
+# TestPyPI is deliberately not used: every v* tag publishes straight to PyPI, pre-releases included.
 
 on:
   push:
@@ -79,12 +79,17 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish-testpypi:
+  publish-pypi:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    # !!! IMPORTANT !!!
+    # The GitHub environment "pypi" should be configured (Settings > Environments > pypi) with a
+    # REQUIRED REVIEWER (the maintainer) so that publishing to PyPI waits for manual approval.
+    # Releases to PyPI cannot be undone, and a version number can never be reused.
     environment:
-      name: testpypi
-      url: https://test.pypi.org/p/qascade
+      name: pypi
+      url: https://pypi.org/p/qascade
     permissions:
       id-token: write
     steps:
@@ -93,15 +98,12 @@ jobs:
         with:
           name: dist
           path: dist/
-      - name: Publish to TestPyPI
+      - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
 
-  verify-testpypi:
-    name: verify-testpypi (${{ matrix.os }})
-    needs: [build, publish-testpypi]
+  verify-pypi:
+    name: verify-pypi (${{ matrix.os }})
+    needs: [build, publish-pypi]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -129,22 +131,19 @@ jobs:
           model = QNNBoostClassifier(n_estimators=2, max_iter=5, random_state=0).fit(X, y)
           print("training accuracy:", model.score(X, y))
           PY
-      - name: Install from TestPyPI in a fresh venv (with retries) and run smoke test
+      - name: Install from PyPI in a fresh venv (with retries) and run smoke test
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           python -m venv venv
           if [ "$RUNNER_OS" = "Windows" ]; then PY=venv/Scripts/python; else PY=venv/bin/python; fi
-          # TestPyPI indexing can lag behind the upload, so retry.
+          # PyPI's CDN can lag behind the upload, so retry.
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if "$PY" -m pip install --no-cache-dir \
-                --index-url https://test.pypi.org/simple/ \
-                --extra-index-url https://pypi.org/simple/ \
-                "qascade==${VERSION}"; then
+            if "$PY" -m pip install --no-cache-dir "qascade==${VERSION}"; then
               break
             fi
             if [ "$attempt" = "10" ]; then
-              echo "qascade==${VERSION} not installable from TestPyPI after 10 attempts" >&2
+              echo "qascade==${VERSION} not installable from PyPI after 10 attempts" >&2
               exit 1
             fi
             echo "Attempt $attempt failed; retrying in 30 s"
@@ -152,31 +151,8 @@ jobs:
           done
           "$PY" smoke.py "$VERSION"
 
-  publish-pypi:
-    # Real PyPI: only for final-release tags (no a, b, rc or dev markers in the version).
-    needs: [build, verify-testpypi]
-    if: github.ref_type == 'tag' && needs.build.outputs.prerelease == 'false'
-    runs-on: ubuntu-latest
-    # !!! IMPORTANT !!!
-    # The GitHub environment "pypi" MUST be configured (Settings > Environments > pypi) with a
-    # REQUIRED REVIEWER (the maintainer) so that publishing to the real PyPI always waits for
-    # manual approval. Do not remove that protection rule. Releases to PyPI cannot be undone.
-    environment:
-      name: pypi
-      url: https://pypi.org/p/qascade
-    permissions:
-      id-token: write
-    steps:
-      - name: Download dist
-        uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist/
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-
   github-release:
-    needs: publish-pypi
+    needs: [build, publish-pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -192,3 +168,4 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}

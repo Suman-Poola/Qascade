@@ -79,6 +79,7 @@ mkdocs build --strict           # what CI runs; warnings are errors
 3. Commit, push to `main`, and wait for CI to pass.
 4. Tag the commit `vX.Y.Z` (the tag without the `v` must equal the version in `_version.py`) and
    push the tag.
-5. The tag triggers the release workflow: it builds the package, publishes to TestPyPI, checks the
-   install, then publishes to PyPI after the maintainer approves the `pypi` environment. It then
-   creates the GitHub release for the tag.
+5. The tag triggers the release workflow: it builds the package, publishes it to PyPI (after the
+   maintainer approves the `pypi` environment, if it has a required reviewer), checks that it
+   installs from PyPI on Linux, Windows and macOS, and creates the GitHub release for the tag.
+   Pre-release tags such as `v0.1.0rc1` are published to PyPI too, marked as pre-releases.
