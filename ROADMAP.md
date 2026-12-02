@@ -13,7 +13,7 @@ one, open an [issue](https://github.com/Suman-Poola/Qascade/issues).
 
 - **A stable API.** From 1.0, a breaking change comes only in a major release, after at least one
   minor release with a deprecation warning.
-- **Fast enough for real experiments.** A compiled C++ simulation engine, with prebuilt wheels
+- **Fast enough for real experiments.** A compiled Rust simulation engine, with prebuilt wheels
   for Linux, macOS and Windows.
 - **Ready for long hardware runs.** Fits can be monitored, checkpointed, resumed and held to a
   hard budget.
@@ -119,37 +119,41 @@ Models:
 - **Optimisers:** learning-rate schedules, gradient clipping, and Rotosolve-style sequential
   minimisation, which needs no learning rate.
 
-## 0.4: a C++ engine
+## 0.4: a Rust engine
 
 Statevector simulation takes about 90% of fitting time: the forward pass, the observable and the
 adjoint gradient. These are `_forward`, `_observe` and `_adjoint` in
-`qascade/execution/_statevector.py`. These calculations move to C++. Everything else stays in
-Python: circuit analysis and gate fusion, losses, optimisers and boosting.
+`qascade/execution/_statevector.py`. These calculations move to Rust (decision 36). Everything
+else stays in Python: circuit analysis and gate fusion, losses, optimisers and boosting.
 
-- **Interface.** Python still analyses and fuses the circuit. It then passes the circuit to C++
+- **Interface.** Python still analyses and fuses the circuit. It then passes the circuit to Rust
   as flat arrays: gate codes, qubits, parameter columns, angle slopes and offsets, and small gate
-  matrices. C++ returns expectation values, per-sample gradients, and the loss-weighted gradient
+  matrices. Rust returns expectation values, per-sample gradients, and the loss-weighted gradient
   that the learners use.
-- **Parallelism.** Samples are independent, so OpenMP threads run over samples.
+- **Parallelism.** Samples are independent, so Rayon threads run over samples.
+  - Rayon is a plain Rust library, so no OpenMP runtime has to be bundled with the wheels.
   - A fixed summation order keeps results independent of the thread count.
   - A thread setting composes with `n_jobs`.
 - **Expected gain, to be confirmed with the benchmark suite.**
   - Estimated 3–5x at 4 qubits and 10–30x at 6–8 qubits on one thread, before multithreading.
   - A 20-stage fit with 8-qubit learners takes about 20 minutes on one core today, so it should
     take a few minutes.
-- **Tooling.** nanobind bindings, built with scikit-build-core and CMake. cibuildwheel builds
-  wheels for Linux (x86_64, aarch64), macOS (arm64) and Windows (x86_64) on Python 3.11–3.14.
+- **Tooling.** PyO3 and rust-numpy bindings, built with maturin. CI builds wheels for Linux
+  (x86_64, aarch64), macOS (arm64) and Windows (x86_64). One stable-ABI (abi3) wheel per
+  platform covers Python 3.11–3.14.
 - **The NumPy engine stays,** as a fallback where no compiled wheel exists, and as the reference
   implementation.
   - CI checks that both engines agree on values and gradients to about 1e-12 on random circuits,
     and report identical circuit counts.
   - One CI job forces the NumPy engine.
-  - `StatevectorEngine` gains a choice of `"auto"`, `"numpy"` or `"cpp"`.
+  - `StatevectorEngine` gains a choice of `"auto"`, `"numpy"` or `"rust"`.
 - **Decide first,** and record the decision in `DECISIONS.md`: does the extension ship inside
   `qascade` or as a separate optional package? Either way, `pip install qascade` must keep
-  working without a compiler.
-- **Release changes.** The build backend moves from hatchling to scikit-build-core, which changes
-  the release workflow. macOS wheels must bundle an OpenMP runtime.
+  working without a Rust toolchain.
+  - Inside `qascade`, the build backend moves from hatchling to maturin, and installing from
+    source on a platform without a wheel needs Rust.
+  - A separate package, installed with an extra such as `qascade[rust]`, keeps `qascade` itself
+    pure Python.
 
 ## 0.5: other frameworks
 
@@ -157,7 +161,7 @@ Python: circuit analysis and gate fusion, losses, optimisers and boosting.
   access to those frameworks' simulators, such as Lightning and qsim, and to their devices.
   - Circuits are converted at the engine boundary, so the QCNN builder and the boosters do not
     change.
-  - The flat circuit format designed for the C++ engine could serve as a framework-neutral
+  - The flat circuit format designed for the Rust engine could serve as a framework-neutral
     format.
 - **PennyLane and Cirq circuits in `CircuitRegressor`.**
 - **OpenQASM 3 export** of a fitted learner's circuit.
@@ -194,6 +198,6 @@ Not tied to a release:
 - **Quantum kernel estimators** (fidelity kernels with SVR and SVC), as in Qiskit Machine
   Learning and sQUlearn. They would widen what Qascade covers, at the cost of focus on boosting.
 - **A PyTorch or JAX bridge,** to use a learner as a layer in a larger model.
-- **GPU simulation,** through CUDA in the C++ engine or through the GPU devices of the PennyLane
-  engine.
+- **GPU simulation,** through the GPU devices of the PennyLane engine, or a CUDA kernel in the
+  compiled engine.
 - **Multi-output regression.**
