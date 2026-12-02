@@ -414,12 +414,19 @@ class _BaseQNNBoost(BaseEstimator):
             return np.arange(n_samples), np.zeros(0, dtype=np.intp)
         seed_seq = np.random.SeedSequence(self._seed_entropy, spawn_key=(_SPLIT_KEY,))
         seed = int(np.random.default_rng(seed_seq).integers(_MAX_SEED))
-        train, val = train_test_split(
-            np.arange(n_samples),
-            test_size=self.validation_fraction,
-            random_state=seed,
-            stratify=y if self._classification else None,
-        )
+        try:
+            train, val = train_test_split(
+                np.arange(n_samples),
+                test_size=self.validation_fraction,
+                random_state=seed,
+                stratify=y if self._classification else None,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"The validation split for early stopping failed with {n_samples} samples and "
+                f"validation_fraction={self.validation_fraction}. Use more samples, a different "
+                "validation_fraction, or turn off early stopping with n_iter_no_change=None."
+            ) from exc
         return np.sort(train), np.sort(val)
 
     def _total_executions(self, estimators: Sequence[Sequence[Any]]) -> int:

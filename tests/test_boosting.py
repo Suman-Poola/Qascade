@@ -124,6 +124,34 @@ def test_early_stopping_classifier_is_stratified(binary_data):
     assert np.argmin(model.validation_score_) == model.n_estimators_ - 1
 
 
+def test_early_stopping_split_failure_explains_parameters():
+    X = np.array([[0.0], [1.0], [2.0]])
+    y = np.array([0, 0, 1])  # the class with one member cannot be stratified
+    with pytest.raises(ValueError, match="validation split for early stopping failed") as info:
+        QNNBoostClassifier(
+            weak_learner=_tree(1), n_estimators=3, n_iter_no_change=2, random_state=0
+        ).fit(X, y)
+    assert "3 samples" in str(info.value)
+    assert "n_iter_no_change=None" in str(info.value)
+    assert info.value.__cause__ is not None
+
+
+def test_early_stopping_split_failure_with_two_samples():
+    X = np.array([[0.0], [1.0]])
+    y = np.array([0, 1])
+    with pytest.raises(ValueError, match="validation split for early stopping failed"):
+        QNNBoostClassifier(
+            weak_learner=_tree(1), n_estimators=3, n_iter_no_change=2, random_state=0
+        ).fit(X, y)
+
+
+def test_early_stopping_regressor_split_failure_with_one_sample():
+    with pytest.raises(ValueError, match="validation split for early stopping failed"):
+        QNNBoostRegressor(
+            weak_learner=_tree(1), n_estimators=3, n_iter_no_change=2, random_state=0
+        ).fit(np.array([[0.0]]), np.array([1.0]))
+
+
 def test_max_circuit_executions(regression_data):
     X, y = regression_data
     model = QNNBoostRegressor(
