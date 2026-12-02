@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ROADMAP.md`: the work planned up to version 1.0, based on the audit in
+  `memos/audit-v0.1.md`.
+
 ## [0.1.0rc1] - 2026-12-01
 
 ### Added

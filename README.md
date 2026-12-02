@@ -109,6 +109,7 @@ training method, with classical baselines alongside (see decision 8 in
 
 - [Documentation](https://github.com/Suman-Poola/Qascade/tree/main/docs)
 - [Decision log](https://github.com/Suman-Poola/Qascade/blob/main/DECISIONS.md)
+- [Roadmap to 1.0](https://github.com/Suman-Poola/Qascade/blob/main/ROADMAP.md)
 - [Contributing](https://github.com/Suman-Poola/Qascade/blob/main/CONTRIBUTING.md)
 - [Citation](https://github.com/Suman-Poola/Qascade/blob/main/CITATION.cff)
 - [Changelog](https://github.com/Suman-Poola/Qascade/blob/main/CHANGELOG.md)

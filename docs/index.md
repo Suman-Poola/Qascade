@@ -10,7 +10,8 @@ The estimators are `QNNBoostRegressor` and `QNNBoostClassifier` (boosted quantum
 networks). Their default weak learner, `QNNRegressor`, is a small QCNN.
 
 !!! note "Status"
-    Qascade is a v0.1 pre-release. The API may change before 1.0.
+    Qascade is a v0.1 pre-release. The API may change before 1.0; the [roadmap](roadmap.md)
+    lists the planned changes.
 
 ## Quickstart
 
@@ -33,6 +34,7 @@ The model is an ordinary scikit-learn estimator, so it works in pipelines, with
   saving and reproducibility.
 - The [API reference](api.md) documents every public class and function.
 - The [decision log](decisions.md) records why the package is built the way it is.
+- The [roadmap](roadmap.md) lists the work planned up to version 1.0.
 
 ## Scope
 

@@ -26,6 +26,7 @@ nav:
   - User guide: user-guide.md
   - API reference: api.md
   - Decision log: decisions.md
+  - Roadmap: roadmap.md
   - Changelog: changelog.md
 
 markdown_extensions:
