@@ -1,4 +1,5 @@
 site_name: Qascade
+site_url: !ENV [READTHEDOCS_CANONICAL_URL, "https://qascade.readthedocs.io/en/latest/"]
 site_description: Gradient boosting of small quantum convolutional neural networks, with a scikit-learn API on Qiskit primitives.
 repo_url: https://github.com/Suman-Poola/Qascade
 repo_name: Suman-Poola/Qascade

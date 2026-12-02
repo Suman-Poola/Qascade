@@ -1,5 +1,7 @@
 # Qascade
 
+[![PyPI version](https://img.shields.io/pypi/v/qascade)](https://pypi.org/project/qascade/) [![Supported Python versions](https://img.shields.io/pypi/pyversions/qascade)](https://pypi.org/project/qascade/) [![CI status](https://github.com/Suman-Poola/Qascade/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Suman-Poola/Qascade/actions/workflows/ci.yml) [![Licence: Apache-2.0](https://img.shields.io/pypi/l/qascade)](https://github.com/Suman-Poola/Qascade/blob/main/LICENSE)
+
 Qascade is a Python package for gradient boosting of small quantum convolutional neural networks
 (QCNNs). It follows Friedman's functional gradient boosting: each stage fits a few-qubit
 parameterised circuit to the pseudo-residuals of a loss function, and the stages are added up
