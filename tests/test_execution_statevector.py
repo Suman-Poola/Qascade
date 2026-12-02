@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 from qiskit.circuit import Parameter, ParameterVector, QuantumCircuit
@@ -432,3 +434,20 @@ def test_engine_options():
     assert compiled.num_qubits == 1
     assert compiled.circuit is qc
     assert compiled.observable == SparsePauliOp("X")
+
+
+def test_usage_is_exact_under_threads():
+    theta = Parameter("t")
+    qc = QuantumCircuit(1)
+    qc.ry(theta, 0)
+    compiled = StatevectorEngine().compile(qc, "Z")
+    values = np.linspace(0.0, 1.0, 5).reshape(-1, 1)
+    n_calls = 200
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: compiled.expectation(values), range(n_calls)))
+        list(pool.map(lambda _: compiled.value_and_gradient(values, [0]), range(n_calls)))
+    assert compiled.usage == ResourceUsage(
+        expectation_evaluations=2 * n_calls * 5,
+        gradient_evaluations=n_calls * 5,
+        circuit_executions=n_calls * 5 * (1 + 1 + 2),
+    )

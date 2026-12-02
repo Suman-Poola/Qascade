@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import doctest
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -731,3 +732,30 @@ EXPECTED_FAILED_CHECKS = {
 )
 def test_sklearn_compatible_estimator(estimator: Any, check: Any) -> None:
     check(estimator)
+
+
+# --------------------------------------------------------------------------------------------
+# concurrent use of one fitted learner
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("estimator", [None, StatevectorEstimator()], ids=["builtin", "primitive"])
+def test_concurrent_predict_attributes_usage_exactly(estimator: Any) -> None:
+    X, y = data_2d(8)
+    model = QNNRegressor(n_qubits=2, max_iter=2, random_state=0, estimator=estimator).fit(X, y)
+    before = model.usage_.copy()
+    expected = model.predict(X)
+    single = model.usage_.circuit_executions - before.circuit_executions
+    assert single == len(X)
+
+    n_calls = 40
+    start = model.usage_.copy()
+    compiled_start = model._get_compiled().usage.copy()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: model.predict(X), range(n_calls)))
+    for result in results:
+        np.testing.assert_allclose(result, expected)
+    assert model.usage_.circuit_executions - start.circuit_executions == n_calls * single
+    assert model.usage_.expectation_evaluations - start.expectation_evaluations == n_calls * len(X)
+    compiled_end = model._get_compiled().usage
+    assert compiled_end.circuit_executions - compiled_start.circuit_executions == n_calls * single

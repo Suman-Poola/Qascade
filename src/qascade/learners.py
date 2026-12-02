@@ -65,6 +65,7 @@ from sklearn.utils.validation import (
 from qascade.circuits import angle_feature_map, get_ansatz, get_feature_map, qcnn_ansatz
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import CompiledCircuit, ResourceUsage, resolve_engine
+from qascade.execution._base import _USAGE_LOCK
 from qascade.optimizers import BaseOptimizer, get_optimizer
 
 __all__ = ["CircuitRegressor", "QNNRegressor"]
@@ -102,12 +103,6 @@ _TRAINING_CONSTRAINTS: dict[str, Any] = {
 def _fit_context_typed(func: _F) -> _F:
     """Typed wrapper of scikit-learn's (untyped) ``_fit_context`` decorator."""
     return cast(_F, _fit_context(prefer_skip_nested_validation=True)(func))
-
-
-def _usage_delta(before: ResourceUsage, after: ResourceUsage) -> ResourceUsage:
-    """Return ``after - before`` field by field."""
-    old = before.as_dict()
-    return ResourceUsage(**{name: value - old[name] for name, value in after.as_dict().items()})
 
 
 def _check_parameters(value: object, name: str) -> tuple[Parameter, ...]:
@@ -409,9 +404,9 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         values = np.empty((angles.shape[0], compiled.num_parameters), dtype=np.float64)
         values[:, : self._n_feature_parameters] = angles
         values[:, self._n_feature_parameters :] = self.weights_
-        before = compiled.usage.copy()
-        out = compiled.expectation(values)
-        self.usage_ += _usage_delta(before, compiled.usage)
+        out, used = compiled._expectation_with_usage(values)
+        with _USAGE_LOCK:
+            self.usage_ += used
         return out
 
     # ------------------------------------------------------------------ fit / predict

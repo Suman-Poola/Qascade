@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
@@ -14,6 +15,10 @@ from numpy.typing import ArrayLike, NDArray
 from qascade.exceptions import NotSupportedError
 
 __all__ = ["CompiledCircuit", "ExpectationEngine", "ResourceUsage"]
+
+# Guards every update of a ``usage`` total, so concurrent calls never lose increments. One
+# module-wide lock is enough: the critical sections are a few integer additions.
+_USAGE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -151,14 +156,25 @@ class CompiledCircuit(ABC):
         ValueError
             If ``values`` has the wrong shape or contains non-finite entries.
         """
+        return self._expectation_with_usage(values)[0]
+
+    def _expectation_with_usage(
+        self, values: ArrayLike
+    ) -> tuple[NDArray[np.float64], ResourceUsage]:
+        """Run :meth:`expectation` and also return what this call alone consumed.
+
+        Reading ``usage`` before and after a call would mix in other threads' work, so callers
+        that attribute usage per call use this instead.
+        """
         x = self._check_values(values)
         n = x.shape[0]
         if n == 0:
-            return np.zeros(0, dtype=np.float64)
+            return np.zeros(0, dtype=np.float64), ResourceUsage()
         out = np.asarray(self._expectation(x), dtype=np.float64)
-        self.usage.expectation_evaluations += n
-        self.usage.circuit_executions += n
-        return out
+        used = ResourceUsage(expectation_evaluations=n, circuit_executions=n)
+        with _USAGE_LOCK:
+            self.usage += used
+        return out, used
 
     def value_and_gradient(
         self, values: ArrayLike, wrt: Sequence[int]
@@ -206,9 +222,13 @@ class CompiledCircuit(ABC):
         value = np.asarray(value, dtype=np.float64)
         gradient = np.asarray(gradient, dtype=np.float64)
         shifted = int(self._shift_counts[list(columns)].sum()) if columns else 0
-        self.usage.expectation_evaluations += n
-        self.usage.gradient_evaluations += n
-        self.usage.circuit_executions += n * (1 + 2 * shifted)
+        used = ResourceUsage(
+            expectation_evaluations=n,
+            gradient_evaluations=n,
+            circuit_executions=n * (1 + 2 * shifted),
+        )
+        with _USAGE_LOCK:
+            self.usage += used
         return value, gradient
 
     @abstractmethod
