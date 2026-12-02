@@ -69,6 +69,6 @@ else:
         ax.contourf(xx, yy, proba, levels=20, cmap="RdBu_r", alpha=0.7)
         ax.scatter(X_test[:, 0], X_test[:, 1], c=y_test, cmap="RdBu_r", edgecolor="k", s=18)
         ax.set_title(f"{name}\ntest accuracy {models[name].score(X_test, y_test):.3f}")
-    out = Path("examples") / "demo_decision_boundaries.png"
+    out = Path(__file__).resolve().parent / "demo_decision_boundaries.png"
     fig.savefig(out, dpi=110)
     print(f"Figure written to {out}")

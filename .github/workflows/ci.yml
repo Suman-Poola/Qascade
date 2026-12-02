@@ -83,6 +83,10 @@ jobs:
           pip install -e ".[docs]"
       - name: Build docs
         run: mkdocs build --strict
+      - name: Run the demo
+        env:
+          MPLBACKEND: Agg
+        run: python examples/demo.py
 
   build:
     runs-on: ubuntu-latest
