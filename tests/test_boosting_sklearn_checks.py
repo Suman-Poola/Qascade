@@ -6,6 +6,7 @@ import pytest
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
+from qascade import QNNRegressor
 from qascade.boosting import QNNBoostClassifier, QNNBoostRegressor, expected_failed_checks
 
 ESTIMATORS = [
@@ -36,5 +37,32 @@ def test_sklearn_compatible_estimator(estimator, check):
             check(estimator)
         except AssertionError:
             pytest.xfail(reason)
+        return
+    check(estimator)
+
+
+SHARED_ESTIMATORS = [
+    QNNBoostClassifier(
+        weak_learner=QNNRegressor(n_qubits=4, ansatz="hardware_efficient", max_iter=20),
+        multiclass="shared",
+        n_estimators=10,
+        random_state=0,
+    )
+]
+
+
+# Boosting circuit learners trains iteratively, so the rounding differences between a weighted
+# fit and a fit on repeated rows grow to about 1e-4 in the probabilities (the "independent"
+# mode of the classifier shows the same); whether the check's tolerance is met is not portable.
+ITERATIVE_CHECK = "check_sample_weight_equivalence_on_dense_data"
+
+
+@parametrize_with_checks(SHARED_ESTIMATORS, expected_failed_checks=expected_failed_checks)
+def test_sklearn_compatible_shared_multiclass(estimator, check):
+    if getattr(check, "func", check).__name__ == ITERATIVE_CHECK:
+        try:
+            check(estimator)
+        except AssertionError:
+            pytest.xfail("iterative circuit training amplifies rounding differences")
         return
     check(estimator)

@@ -185,15 +185,23 @@ def _accumulate(
     return raw
 
 
-def _validated_prediction(learner: Any, X: FloatArray) -> FloatArray:
+def _validated_prediction(learner: Any, X: FloatArray, n_outputs: int | None = None) -> FloatArray:
+    """Predictions of a learner: shape ``(n,)``, or ``(n, n_outputs)`` for a shared stage."""
     pred = np.asarray(learner.predict(X), dtype=np.float64)
-    if pred.ndim == 2 and pred.shape[1] == 1:
-        pred = pred[:, 0]
-    if pred.shape != (X.shape[0],):
-        raise ValueError(
-            f"The weak learner {type(learner).__name__} returned predictions of shape "
-            f"{pred.shape} for {X.shape[0]} samples; a single-output regressor is required."
-        )
+    if n_outputs is not None:
+        if pred.shape != (X.shape[0], n_outputs):
+            raise ValueError(
+                f"The shared-output learner {type(learner).__name__} returned predictions of "
+                f"shape {pred.shape}; expected {(X.shape[0], n_outputs)}."
+            )
+    else:
+        if pred.ndim == 2 and pred.shape[1] == 1:
+            pred = pred[:, 0]
+        if pred.shape != (X.shape[0],):
+            raise ValueError(
+                f"The weak learner {type(learner).__name__} returned predictions of shape "
+                f"{pred.shape} for {X.shape[0]} samples; a single-output regressor is required."
+            )
     if not np.all(np.isfinite(pred)):
         raise ValueError(
             f"The weak learner {type(learner).__name__} returned NaN or infinite predictions."
@@ -482,16 +490,42 @@ class _BaseQNNBoost(BaseEstimator):
         k_out = self.loss_.n_outputs
         if X.shape[0] == 0:
             return [np.zeros((0, k_out)) for _ in range(n_stages)]
-        pairs = [(j, k) for j in range(n_stages) for k in range(k_out)]
+        shared = self._shared_stages()
+        pairs = [(j, k) for j in range(n_stages) for k in range(len(self.estimators_[j]))]
 
         def predict_one(pair: tuple[int, int]) -> FloatArray:
             j, k = pair
             return _validated_prediction(
-                self.estimators_[j][k], X[:, self.estimator_features_[j][k]]
+                self.estimators_[j][k],
+                X[:, self.estimator_features_[j][k]],
+                k_out if shared else None,
             )
 
         preds = self._parallel(predict_one, pairs)
+        if shared:  # one learner per stage, whose predictions are the stage's K outputs
+            return list(preds)
         return [np.column_stack(preds[j * k_out : (j + 1) * k_out]) for j in range(n_stages)]
+
+    def _shared_stages(self) -> bool:
+        """Whether the fitted stages hold one multi-output learner each (``"shared"`` mode)."""
+        return bool(getattr(self, "_shared_outputs", False))
+
+    def _wants_shared(self, loss: BaseLoss) -> bool:
+        """Whether this fit uses one multi-output learner per stage (classifier option)."""
+        return getattr(self, "multiclass", "independent") == "shared" and loss.n_outputs > 1
+
+    def _make_shared_template(self, template: Any, n_outputs: int) -> Any:
+        """Build the private multi-output learner of ``multiclass="shared"`` from a template."""
+        from qascade.learners import QNNRegressor, _SharedOutputQNNRegressor
+
+        if type(template) is not QNNRegressor:
+            raise ValueError(
+                f"multiclass='shared' needs weak_learner=None or a QNNRegressor (its settings "
+                f"are copied into a learner with {n_outputs} outputs); got "
+                f"{type(template).__name__}. Use multiclass='independent' for other learners."
+            )
+        params = template.get_params(deep=False)
+        return _SharedOutputQNNRegressor(**{**params, "n_outputs": n_outputs})
 
     def _draw_entropy(self) -> int:
         rs: Any = self.random_state
@@ -643,6 +677,13 @@ class _BaseQNNBoost(BaseEstimator):
                     "warm_start=False to fit a smaller model from scratch."
                 )
             loss = self.loss_
+            if self._wants_shared(loss) != self._shared_stages():
+                previous = "shared" if self._shared_stages() else "independent"
+                raise ValueError(
+                    f"multiclass={getattr(self, 'multiclass', 'independent')!r} differs from the "
+                    f"previous fit, whose stages are {previous}; the learners of a warm-started "
+                    "model cannot change layout. Set warm_start=False or restore multiclass."
+                )
         else:
             loss = self._make_loss()
             self._seed_entropy = self._draw_entropy()
@@ -667,6 +708,8 @@ class _BaseQNNBoost(BaseEstimator):
         else:
             self._check_no_deprecated_with_learner()
             template = self.weak_learner
+        if self._wants_shared(loss):
+            template = self._make_shared_template(template, loss.n_outputs)
         supports_sw = has_fit_parameter(template, "sample_weight")
         if not supports_sw and not np.all(sw_tr == sw_tr[0]):
             raise ValueError(
@@ -683,6 +726,7 @@ class _BaseQNNBoost(BaseEstimator):
             self.init_raw_prediction_ = np.asarray(
                 loss.init_raw_prediction(y_tr, sw_tr), dtype=np.float64
             )
+            self._shared_outputs = self._wants_shared(loss)
             self.estimators_ = []
             self.estimator_features_ = []
             self.estimator_weights_ = np.zeros((0, loss.n_outputs))
@@ -730,6 +774,9 @@ class _BaseQNNBoost(BaseEstimator):
     ) -> None:
         early = self.n_iter_no_change is not None
         k_out = loss.n_outputs
+        shared = self._shared_stages()
+        # Learners per stage: one per output, or a single multi-output learner when shared.
+        n_learners = 1 if shared else k_out
         n_tr, n_va = X_tr.shape[0], X_va.shape[0]
         n_features = X_tr.shape[1]
         init = self.init_raw_prediction_
@@ -834,9 +881,9 @@ class _BaseQNNBoost(BaseEstimator):
                 all_features
                 if n_sub == n_features
                 else np.sort(rng.choice(n_features, n_sub, replace=False))
-                for _ in range(k_out)
+                for _ in range(n_learners)
             ]
-            seeds = [int(rng.integers(_MAX_SEED)) for _ in range(k_out)]
+            seeds = [int(rng.integers(_MAX_SEED)) for _ in range(n_learners)]
 
             neg_grad = loss.negative_gradient(y_tr, raw_tr, sw_tr)
             # Learners are trained on the in-bag rows with positive weight only: a zero-weight
@@ -846,19 +893,26 @@ class _BaseQNNBoost(BaseEstimator):
 
             learner_budget: int | None = None
             if self.max_circuit_executions is not None and budgeted:
-                # Each of the K learners may spend ``remaining // K`` executions in total: its
-                # fit (readout included, enforced by the learner) plus the predictions the
-                # booster runs on it below, one execution per training row and per validation
-                # row. The prediction cost is reserved; the rest is the learner's budget.
-                prediction_cost = n_tr + n_va
-                share = (self.max_circuit_executions - spent) // k_out
-                minimum = int(fit_rows.size) + prediction_cost
+                # Each learner of the stage may spend ``remaining // n_learners`` executions in
+                # total: its fit (readout included, enforced by the learner) plus the predictions
+                # the booster runs on it below, one execution per training row and per validation
+                # row (times the measurement bases of a multi-output circuit). The prediction
+                # cost is reserved; the rest is the learner's budget. A shared stage has one
+                # learner, which takes it all.
+                if shared:
+                    prediction_cost = template.prediction_cost(n_tr + n_va)
+                    fit_cost = template.prediction_cost(int(fit_rows.size))
+                else:
+                    prediction_cost = n_tr + n_va
+                    fit_cost = int(fit_rows.size)
+                share = (self.max_circuit_executions - spent) // n_learners
+                minimum = fit_cost + prediction_cost
                 if share < minimum:
                     self._emit(
                         f"Stopping before stage {m + 1}: the remaining budget "
                         f"{self.max_circuit_executions - spent} of "
                         f"{self.max_circuit_executions} circuit executions cannot pay for one "
-                        f"stage ({k_out} learner(s) needing {minimum} each: readout on "
+                        f"stage ({n_learners} learner(s) needing {minimum} each: readout on "
                         f"{fit_rows.size} rows plus {prediction_cost} prediction rows)."
                     )
                     break
@@ -881,14 +935,22 @@ class _BaseQNNBoost(BaseEstimator):
                 if learner_budget is not None:
                     learner.set_params(max_circuit_executions=learner_budget)
                 fit_params = {"sample_weight": sw_tr[rows]} if pass_sw else {}
-                learner.fit(X_tr[np.ix_(rows, feats[k])], neg_grad[rows, k], **fit_params)
-                h_tr = _validated_prediction(learner, X_tr[:, feats[k]])
-                h_va = _validated_prediction(learner, X_va[:, feats[k]]) if n_va else np.zeros(0)
+                target = neg_grad[rows] if shared else neg_grad[rows, k]
+                learner.fit(X_tr[np.ix_(rows, feats[k])], target, **fit_params)
+                width = k_out if shared else None
+                h_tr = _validated_prediction(learner, X_tr[:, feats[k]], width)
+                if n_va:
+                    h_va = _validated_prediction(learner, X_va[:, feats[k]], width)
+                else:
+                    h_va = np.zeros((0, k_out) if shared else 0)
                 return learner, h_tr, h_va
 
-            fitted = self._parallel(fit_one, list(range(k_out)))
-            h_tr = np.column_stack([f[1] for f in fitted])
-            h_va = np.column_stack([f[2] for f in fitted]) if n_va else np.zeros((0, k_out))
+            fitted = self._parallel(fit_one, list(range(n_learners)))
+            if shared:
+                h_tr, h_va = fitted[0][1], fitted[0][2]
+            else:
+                h_tr = np.column_stack([f[1] for f in fitted])
+                h_va = np.column_stack([f[2] for f in fitted]) if n_va else np.zeros((0, k_out))
 
             if self.line_search:
                 gamma = loss.line_search(y_tr[rows], raw_tr[rows], h_tr[rows], sw_tr[rows])
@@ -1085,7 +1147,8 @@ class _BaseQNNBoost(BaseEstimator):
 
         The training-loss reduction achieved by each stage's own step (before any corrective
         re-weighting; negative reductions count as zero) is split equally among the ``K``
-        learners of the stage and then equally among the features each learner saw, summed
+        learners of the stage (one in ``multiclass="shared"`` mode) and then equally among the
+        features each learner saw, summed
         over stages and normalised to sum to 1 (all zeros if no stage reduced the loss).
 
         This only says which features the stages that helped happened to see; it ignores how
@@ -1427,7 +1490,8 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
 
     Binary problems boost the log-odds with :class:`~qascade.losses.LogLoss` (one learner per
     stage); problems with ``K > 2`` classes use :class:`~qascade.losses.MultinomialLoss` with
-    one learner per class and stage.
+    one learner per class and stage, or, with ``multiclass="shared"``, one circuit per stage
+    that is read out ``K`` times.
 
     Parameters
     ----------
@@ -1443,13 +1507,31 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         learner fits, the line search, the training loss and the early-stopping validation
         loss of the internal split, as in ``HistGradientBoostingClassifier``. They are not
         applied to a validation set passed to ``fit``.
+    multiclass : "independent" or "shared", default="independent"
+        How a problem with ``K > 2`` classes is fitted (binary problems ignore it).
+        ``"independent"`` fits ``K`` learners per stage, one per column of the multinomial
+        negative gradient. ``"shared"`` fits *one* circuit per stage with a single set of
+        weights, read out by ``K`` single-``Z`` observables on ``K`` distinct qubits; one
+        measurement basis gives all ``K`` values, so a stage costs about ``1/K`` of the circuit
+        executions of ``"independent"`` (see ``n_circuit_executions_``). Its accuracy is similar
+        to, and on small problems often slightly below, ``"independent"``: it is a cost option,
+        not an accuracy gain. It needs ``weak_learner=None`` or a
+        :class:`~qascade.learners.QNNRegressor` whose circuit has at least ``K`` readout qubits
+        (with the default QCNN, which reads out one qubit, it does not; use
+        ``QNNRegressor(ansatz="hardware_efficient")``, which reads out every qubit, with
+        ``n_qubits >= K``); anything else raises a ``ValueError`` at ``fit``. A stage then has
+        one learner, so ``n_jobs`` has nothing to parallelise within it, ``estimators_[j]``
+        holds that single multi-output learner and ``estimator_features_[j]`` its one feature
+        subset; the learners' ``max_circuit_executions`` share is the whole remaining budget
+        rather than ``1/K`` of it. With ``warm_start=True`` the setting must not change between
+        fits.
     n_estimators : int, default=20
         Maximum number of boosting stages.
     learning_rate : float, default=0.3
         Shrinkage applied to every stage's step.
     subsample : float in (0, 1], default=1.0
         Fraction of training rows drawn without replacement for each stage (shared by the
-        ``K`` learners of a stage).
+        learners of a stage).
     max_features : int, float, "sqrt" or None, default=None
         Features each weak learner sees, redrawn every stage and for every class. ``None``:
         all features, or the learner's ``feature_capacity`` if that is smaller. int: that many
@@ -1567,7 +1649,8 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     classes_ : ndarray of shape (n_classes,)
         Class labels.
     estimators_ : list of list of regressors
-        ``n_estimators_`` stages of ``K`` fitted learners (``K = 1`` for binary problems).
+        ``n_estimators_`` stages of ``K`` fitted learners (``K = 1`` for binary problems); one
+        multi-output learner per stage with ``multiclass="shared"``.
     estimator_features_ : list of list of ndarray
         Feature indices each learner was trained on (and is evaluated on).
     estimator_weights_ : ndarray of shape (n_estimators_, K)
@@ -1638,6 +1721,7 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         **_COMMON_CONSTRAINTS,
         "loss": [StrOptions({"log_loss"}), BaseLoss],
         "class_weight": [dict, StrOptions({"balanced"}), None],
+        "multiclass": [StrOptions({"independent", "shared"})],
     }
 
     def __init__(
@@ -1645,6 +1729,7 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         *,
         loss: str | BaseLoss = "log_loss",
         class_weight: dict[Any, float] | str | None = None,
+        multiclass: str = "independent",
         n_estimators: int = 20,
         learning_rate: float = 0.3,
         subsample: float = 1.0,
@@ -1704,11 +1789,12 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
             verbose=verbose,
         )
         self.class_weight = class_weight
+        self.multiclass = multiclass
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # Models saved before ``class_weight`` existed get its default, so that ``get_params``
-        # and ``clone`` work on them.
-        super().__setstate__({"class_weight": None, **state})
+        # Models saved before ``class_weight`` or ``multiclass`` existed get their defaults, so
+        # that ``get_params`` and ``clone`` work on them.
+        super().__setstate__({"class_weight": None, "multiclass": "independent", **state})
 
     def __sklearn_tags__(self) -> Any:
         tags = super().__sklearn_tags__()

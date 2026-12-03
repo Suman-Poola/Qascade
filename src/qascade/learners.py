@@ -50,7 +50,7 @@ import copy
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from numbers import Integral, Real
-from typing import Any, ClassVar, Self, TypeVar, cast
+from typing import Any, ClassVar, Self, TypeAlias, TypeVar, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -86,6 +86,9 @@ from qascade.optimizers import BaseOptimizer, SequentialMinimizer, get_optimizer
 __all__ = ["CircuitRegressor", "QNNRegressor"]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+
+#: One observable, or a list of them for a circuit with several outputs.
+_Observables: TypeAlias = SparsePauliOp | list[SparsePauliOp]
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.intp]
@@ -178,8 +181,9 @@ class _WeightedMSE:
         Compiled circuit whose columns are the feature parameters followed by the weights.
     angles : ndarray of shape (n, n_feature_parameters)
         Feature-parameter values of the training rows.
-    target : ndarray of shape (n,)
-        Standardised targets.
+    target : ndarray of shape (n,) or (n, K)
+        Standardised targets; with ``K`` columns the loss is the sum over the columns and the
+        compiled circuit must have ``K`` outputs.
     sample_weight : ndarray of shape (n,)
         Positive row weights.
     batch_size : int or None
@@ -227,6 +231,8 @@ class _WeightedMSE:
         out = self.compiled.expectation(self._values(weights))
         sw = self.sample_weight[self.rows]
         residual = out - self.target[self.rows]
+        if residual.ndim == 2:  # several outputs: the sum over outputs of the weighted MSE
+            return float(np.sum(sw[:, None] * residual * residual) / sw.sum())
         return float(np.dot(sw, residual * residual) / sw.sum())
 
     def value_and_gradient(self, weights: FloatArray) -> tuple[float, FloatArray]:
@@ -234,11 +240,15 @@ class _WeightedMSE:
         sw = self.sample_weight[self.rows]
         target = self.target[self.rows]
         total = sw.sum()
+        factor = sw[:, None] if target.ndim == 2 else sw
         out, gradient = self.compiled.value_and_weighted_gradient(
-            self._values(weights), self.wrt, lambda out: (2.0 / total) * sw * (out - target)
+            self._values(weights), self.wrt, lambda out: (2.0 / total) * factor * (out - target)
         )
         residual = out - target
-        value = float(np.dot(sw, residual * residual) / total)
+        if residual.ndim == 2:
+            value = float(np.sum(factor * residual * residual) / total)
+        else:
+            value = float(np.dot(sw, residual * residual) / total)
         return value, np.asarray(gradient, dtype=np.float64)
 
 
@@ -308,7 +318,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     _input_offset: FloatArray
     _input_scale: FloatArray | None
     _circuit: QuantumCircuit
-    _observable: SparsePauliOp
+    _observable: _Observables
     _parameters: tuple[Parameter, ...]
     _n_feature_parameters: int
 
@@ -337,7 +347,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
 
     def _build(
         self, n_features: int
-    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], _Observables]:
         """Return ``(circuit, feature_parameters, weight_parameters, observable)``."""
         raise NotImplementedError
 
@@ -590,7 +600,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         """
         if self.clip_inputs and self.input_scaling is None:
             raise ValueError('clip_inputs=True requires input_scaling="minmax".')
-        X_arr, y_arr = validate_data(self, X, y, dtype=np.float64, y_numeric=True)
+        X_arr, y_arr = self._validate_data_xy(X, y)
         sw = _check_sample_weight(sample_weight, X_arr, dtype=np.float64, ensure_non_negative=True)
         if not sw.sum() > 0:  # pragma: no cover - scikit-learn usually rejects this first
             raise ValueError("sample_weight must have a positive sum.")
@@ -610,11 +620,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         angles = self._scale_inputs(X_fit)
 
         # Target standardisation.
-        mean = float(np.average(y_fit, weights=sw_fit))
-        scale = float(np.max(np.abs(y_fit - mean)))
-        if not scale > 0:
-            scale = 1.0
-        target = (y_fit - mean) / scale
+        target = self._standardise_target(y_fit, sw_fit)
 
         # Circuit and engine.
         circuit, features, weights, observable = self._build(X_arr.shape[1])
@@ -721,6 +727,31 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         # Closed-form weighted least-squares readout a * <O> + b.
         self.usage_ = compiled.usage.copy()
         outputs = self._outputs(angles)
+        self.readout_ = self._fit_readout(outputs, y_fit, sw_fit)
+        return self
+
+    # Hooks that the multi-output learner overrides; these are the behaviour of QNNRegressor
+    # and CircuitRegressor.
+
+    def _validate_data_xy(self, X: ArrayLike, y: ArrayLike) -> tuple[FloatArray, FloatArray]:
+        """Validate ``X`` and ``y`` and return them as float arrays."""
+        return cast(
+            "tuple[FloatArray, FloatArray]",
+            validate_data(self, X, y, dtype=np.float64, y_numeric=True),
+        )
+
+    @staticmethod
+    def _standardise_target(y_fit: FloatArray, sw_fit: FloatArray) -> FloatArray:
+        """``(y - mean) / scale`` with ``scale = max |y - mean|`` (1 if 0), in ``[-1, 1]``."""
+        mean = float(np.average(y_fit, weights=sw_fit))
+        scale = float(np.max(np.abs(y_fit - mean)))
+        if not scale > 0:
+            scale = 1.0
+        return (y_fit - mean) / scale
+
+    @staticmethod
+    def _fit_readout(outputs: FloatArray, y_fit: FloatArray, sw_fit: FloatArray) -> Any:
+        """Weighted least-squares ``(slope, intercept)`` of ``y`` on the circuit outputs."""
         out_mean = float(np.average(outputs, weights=sw_fit))
         y_mean = float(np.average(y_fit, weights=sw_fit))
         centred = outputs - out_mean
@@ -729,8 +760,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             slope = float(np.average(centred * (y_fit - y_mean), weights=sw_fit)) / variance
         else:
             slope = 0.0
-        self.readout_ = (slope, y_mean - slope * out_mean)
-        return self
+        return (slope, y_mean - slope * out_mean)
 
     def predict(self, X: ArrayLike) -> FloatArray:
         """Predict ``a * <O>(x, weights_) + b`` for each row.
@@ -927,7 +957,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
 
     def _build(
         self, n_features: int
-    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], _Observables]:
         features = _check_parameters(self.feature_parameters, "feature_parameters")
         weights = _check_parameters(self.weight_parameters, "weight_parameters")
         if len(features) != n_features:
@@ -1161,7 +1191,7 @@ class QNNRegressor(_BaseCircuitRegressor):
 
     def _build(
         self, n_features: int
-    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], _Observables]:
         n_qubits = int(self.n_qubits)
         make_map = get_feature_map(self.feature_map)
         if make_map in (angle_feature_map, zz_feature_map, iqp_feature_map) and (
@@ -1233,3 +1263,161 @@ class QNNRegressor(_BaseCircuitRegressor):
             circuit.metadata = {**(circuit.metadata or {}), "feature_transform": transform}
         observable = _default_observable(ansatz) if self.observable is None else self.observable
         return circuit, features, weights, observable
+
+
+class _SharedOutputQNNRegressor(QNNRegressor):
+    """A :class:`QNNRegressor` with ``n_outputs`` targets from one circuit (private).
+
+    Used by ``QNNBoostClassifier(multiclass="shared")``: one circuit with one set of weights
+    is read out by ``K = n_outputs`` single-``Z`` observables on the first ``K`` of the
+    circuit's readout qubits (``metadata["readout_qubits"]``). They commute qubit-wise, so one
+    measurement basis gives all ``K`` values and a row costs as many circuit executions as for
+    a single observable.
+
+    ``fit(X, Y)`` takes ``Y`` of shape ``(n, K)``; every column is standardised like the target
+    of a :class:`QNNRegressor`, and the weights minimise the *sum over the columns* of the
+    weighted mean squared error between ``<Z_k>`` and the column ``k``. Afterwards one
+    closed-form weighted least-squares readout ``a_k <Z_k> + b_k`` is fitted per output, so
+    ``predict`` returns shape ``(n, K)``. ``readout_`` is a pair of arrays ``(a, b)`` of shape
+    ``(K,)``. Everything else (optimisers, mini-batches, budgets, backends, pickling) is the
+    behaviour of :class:`QNNRegressor`.
+
+    Raises
+    ------
+    ValueError
+        At ``fit`` if the circuit has fewer than ``K`` readout qubits, or if ``observable`` is
+        set (the outputs define their own observables).
+    """
+
+    _parameter_constraints: ClassVar[dict[str, Any]] = {
+        **QNNRegressor._parameter_constraints,
+        "n_outputs": [Interval(Integral, 1, None, closed="left")],
+    }
+
+    #: Measurement bases per circuit execution: single-``Z`` terms commute qubit-wise.
+    _BASES_PER_ROW: ClassVar[int] = 1
+
+    def __init__(
+        self,
+        n_qubits: int = 4,
+        *,
+        n_outputs: int = 2,
+        depth: int | None = None,
+        conv_reps: int = 1,
+        share_weights: bool = True,
+        feature_map: str | Callable[..., Any] = "angle",
+        ansatz: str | Callable[..., Any] = "qcnn",
+        reuploading: int = 1,
+        observable: SparsePauliOp | None = None,
+        input_scaling: str | None = "minmax",
+        clip_inputs: bool = False,
+        optimizer: str | BaseOptimizer = "adam",
+        max_iter: int = 50,
+        learning_rate_init: float | None = None,
+        batch_size: int | None = None,
+        initial_weights: ArrayLike | None = None,
+        estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+        pass_manager: PassManagerLike | None = None,
+        precision: float | None = None,
+        max_circuit_executions: int | None = None,
+        random_state: int | np.random.RandomState | None = None,
+        learning_rate: float | str = "deprecated",
+    ) -> None:
+        super().__init__(
+            n_qubits,
+            depth=depth,
+            conv_reps=conv_reps,
+            share_weights=share_weights,
+            feature_map=feature_map,
+            ansatz=ansatz,
+            reuploading=reuploading,
+            observable=observable,
+            input_scaling=input_scaling,
+            clip_inputs=clip_inputs,
+            optimizer=optimizer,
+            max_iter=max_iter,
+            learning_rate_init=learning_rate_init,
+            batch_size=batch_size,
+            initial_weights=initial_weights,
+            estimator=estimator,
+            pass_manager=pass_manager,
+            precision=precision,
+            max_circuit_executions=max_circuit_executions,
+            random_state=random_state,
+            learning_rate=learning_rate,
+        )
+        self.n_outputs = n_outputs
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.target_tags.multi_output = True
+        tags.target_tags.single_output = False
+        return tags
+
+    @classmethod
+    def prediction_cost(cls, n_rows: int) -> int:
+        """Circuit executions of ``predict`` on ``n_rows`` rows (one per row and basis)."""
+        return int(n_rows) * cls._BASES_PER_ROW
+
+    def _build(
+        self, n_features: int
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], _Observables]:
+        if self.observable is not None:
+            raise ValueError(
+                "observable must be None for a multi-output learner; its outputs are single-Z "
+                "observables on the first n_outputs readout qubits."
+            )
+        circuit, features, weights, _ = super()._build(n_features)
+        n_qubits = int(circuit.num_qubits)
+        readout = list((circuit.metadata or {}).get("readout_qubits", range(n_qubits)))
+        k = int(self.n_outputs)
+        if len(readout) < k:
+            raise ValueError(
+                f"{k} outputs need {k} readout qubits, but this circuit reads out "
+                f"{len(readout)} (qubits {readout}). Use more qubits, a shallower QCNN "
+                "(a smaller depth, so fewer qubits are pooled away), or "
+                "ansatz='hardware_efficient', whose readout is every qubit."
+            )
+        observables = [
+            SparsePauliOp.from_sparse_list([("Z", [q], 1.0)], n_qubits) for q in readout[:k]
+        ]
+        return circuit, features, weights, observables
+
+    def _validate_data_xy(self, X: ArrayLike, y: ArrayLike) -> tuple[FloatArray, FloatArray]:
+        X_arr, Y = validate_data(self, X, y, dtype=np.float64, multi_output=True, y_numeric=True)
+        Y = np.asarray(Y, dtype=np.float64)
+        if Y.ndim == 1:
+            Y = Y[:, None]
+        if Y.ndim != 2 or Y.shape[1] != int(self.n_outputs):
+            raise ValueError(
+                f"Y must have shape (n_samples, n_outputs={self.n_outputs}); got {Y.shape}."
+            )
+        return cast(FloatArray, X_arr), Y
+
+    @staticmethod
+    def _standardise_target(y_fit: FloatArray, sw_fit: FloatArray) -> FloatArray:
+        mean = np.average(y_fit, weights=sw_fit, axis=0)
+        scale = np.max(np.abs(y_fit - mean), axis=0)
+        scale = np.where(scale > 0, scale, 1.0)
+        return np.asarray((y_fit - mean) / scale, dtype=np.float64)
+
+    @staticmethod
+    def _fit_readout(outputs: FloatArray, y_fit: FloatArray, sw_fit: FloatArray) -> Any:
+        out_mean = np.average(outputs, weights=sw_fit, axis=0)
+        y_mean = np.average(y_fit, weights=sw_fit, axis=0)
+        centred = outputs - out_mean
+        variance = np.average(centred * centred, weights=sw_fit, axis=0)
+        covariance = np.average(centred * (y_fit - y_mean), weights=sw_fit, axis=0)
+        ok = variance > _MIN_OUTPUT_VARIANCE
+        slope = np.where(ok, covariance / np.where(ok, variance, 1.0), 0.0)
+        return (slope, y_mean - slope * out_mean)
+
+    def predict(self, X: ArrayLike) -> FloatArray:
+        """Predict ``a_k * <Z_k>(x, weights_) + b_k`` for every output.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_outputs)
+            Predictions. The circuit evaluations are added to ``usage_`` (once per row).
+        """
+        return super().predict(X)

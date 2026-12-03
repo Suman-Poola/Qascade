@@ -332,6 +332,42 @@ print(model.n_estimators_, model.n_circuit_executions_)
 print(model.usage_.as_dict())
 ```
 
+## Cheaper multiclass
+
+With `K > 2` classes the booster fits `K` learners per stage, one for each class, so a stage costs
+`K` times the circuit executions of a binary stage. `multiclass="shared"` fits one circuit per stage
+instead: a single set of weights, read out by `K` single-qubit `Z` observables on `K` different
+qubits. They all commute, so one measurement basis gives the `K` values and a stage costs about `1/K`
+of the executions. The weights minimise the sum of the `K` squared errors against the `K` columns of
+the negative gradient, and each output gets its own closed-form affine readout.
+
+The price is capacity: `K` outputs share one circuit and one set of weights. On the problems we
+tried the accuracy was similar to the default and often slightly lower, so treat the option as a way
+to cut the cost of a multiclass fit (or to fit more stages for the same budget), not as a way to
+gain accuracy.
+
+The circuit needs at least `K` readout qubits. The default QCNN reads out a single qubit, so use
+`ansatz="hardware_efficient"`, which reads out every qubit, with `n_qubits >= K` (or a shallower
+QCNN with enough qubits left after pooling). Otherwise `fit` raises a `ValueError` that says so.
+The weak learner must be `None` or a `QNNRegressor`, whose settings are copied. Binary problems
+ignore the option, a stage has one learner (so `n_jobs` has nothing to run in parallel inside it),
+and `max_circuit_executions` gives that learner the whole remaining budget. Everything else
+(early stopping, `subsample`, `class_weight`, the corrective step, `warm_start`, monitors,
+checkpoints, saving) works as before; `warm_start` cannot switch between the two modes.
+
+```python
+from qascade import QNNBoostClassifier, QNNRegressor
+from sklearn.datasets import load_iris
+
+X, y = load_iris(return_X_y=True)
+learner = QNNRegressor(n_qubits=4, ansatz="hardware_efficient", max_iter=15, random_state=0)
+for mode in ("independent", "shared"):
+    model = QNNBoostClassifier(
+        weak_learner=learner, multiclass=mode, n_estimators=10, random_state=0
+    ).fit(X, y)
+    print(mode, model.n_circuit_executions_, round(model.score(X, y), 3))
+```
+
 ## Engines and Qiskit backends
 
 Two engines sit behind one interface:
