@@ -115,7 +115,7 @@ Hardware:
 - **Done. Batching and sessions.** `max_batch_size` (PUB chunking) is set on the
   `PrimitiveEngine` passed as `estimator`; the user guide covers IBM Runtime sessions and
   batch mode.
-- **A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
+- **In progress. A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
   before a stage starts.
 - **Done. End-to-end tests** of learners and boosters on Aer noise models, fake IBM backends
   and IBM Runtime local mode. Before, these backends were tested at engine level only.
@@ -135,7 +135,7 @@ Models:
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.
-- **Cheaper multiclass.** One circuit read out with K observables per stage instead of K
+- **In progress. Cheaper multiclass.** One circuit read out with K observables per stage instead of K
   circuits, which needs about K times fewer circuit executions.
 - **Done. Losses:** quantile and Poisson.
 - **Done. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
