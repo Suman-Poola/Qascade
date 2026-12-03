@@ -462,3 +462,228 @@ def test_noisy_fake_backend_statistical_agreement():
     assert np.max(np.abs(grad - exact_grad)) < 0.08
     assert np.corrcoef(grad.ravel(), exact_grad.ravel())[0, 1] > 0.95
     assert compiled.usage.circuit_executions == 6 * (1 + 2 * 4)
+
+
+# --------------------------------------------------------------------------- transpilation cache
+
+
+class CountingPassManager:
+    """Wraps a pass manager and counts the transpilations."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.runs = 0
+
+    def run(self, circuit):
+        self.runs += 1
+        return self.inner.run(circuit)
+
+
+def _generic_pass_manager(seed=0):
+    backend = GenericBackendV2(num_qubits=3, seed=seed)
+    return CountingPassManager(
+        generate_preset_pass_manager(optimization_level=1, backend=backend, seed_transpiler=0)
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_transpile_cache():
+    from qascade.execution._primitive import clear_transpile_cache
+
+    clear_transpile_cache()
+    yield
+    clear_transpile_cache()
+
+
+@pytest.mark.aer
+def test_cache_hit_equals_fresh_compile_on_aer():
+    aer = pytest.importorskip("qiskit_aer.primitives")
+    qc, obs = _shared_circuit()
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(aer.EstimatorV2(), pass_manager=pm)
+    first = engine.compile(qc, obs)
+    second = engine.compile(qc, obs)
+    assert pm.runs == 1
+    assert second.isa_circuit == first.isa_circuit
+    assert second.isa_circuit is not first.isa_circuit
+    assert second.isa_circuit.layout == first.isa_circuit.layout
+    assert second.isa_observable == first.isa_observable
+    # The cache never shares mutable state: changing one result leaves the next unchanged.
+    second.isa_circuit.h(0)
+    assert engine.compile(qc, obs).isa_circuit == first.isa_circuit
+    # A fresh transpile (cache cleared) gives the same values and gradients.
+    from qascade.execution._primitive import clear_transpile_cache
+
+    clear_transpile_cache()
+    fresh = engine.compile(qc, obs)
+    assert pm.runs == 2
+    x = np.random.default_rng(8).uniform(-2, 2, size=(3, 3))
+    for compiled in (first, engine.compile(qc, obs)):
+        v1, g1 = compiled.value_and_gradient(x, [0, 1, 2])
+        v2, g2 = fresh.value_and_gradient(x, [0, 1, 2])
+        np.testing.assert_allclose(v1, v2, atol=1e-9)
+        np.testing.assert_allclose(g1, g2, atol=1e-9)
+
+
+def test_cache_is_shared_across_engines_with_one_pass_manager():
+    qc, obs = _shared_circuit()
+    pm = _generic_pass_manager()
+    PrimitiveEngine(StatevectorEstimator(), pass_manager=pm).compile(qc, obs)
+    PrimitiveEngine(StatevectorEstimator(), pass_manager=pm, precision=0.01).compile(qc, obs)
+    assert pm.runs == 1
+
+
+def test_different_pass_managers_and_circuits_never_share_entries():
+    qc, obs = _shared_circuit()
+    pm_a, pm_b = _generic_pass_manager(), _generic_pass_manager()
+    engine_a = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm_a)
+    engine_b = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm_b)
+    engine_a.compile(qc, obs)
+    engine_b.compile(qc, obs)
+    assert (pm_a.runs, pm_b.runs) == (1, 1)
+    # A different observable, extra gate, global phase or angle is a different key.
+    engine_a.compile(qc, SparsePauliOp("XII"))
+    other = qc.copy()
+    other.rx(0.5, 0)
+    engine_a.compile(other, obs)
+    phased = qc.copy()
+    phased.global_phase = 0.25
+    engine_a.compile(phased, obs)
+    close = qc.copy()
+    close.rx(0.5000000001, 0)
+    engine_a.compile(close, obs)
+    assert pm_a.runs == 5
+    engine_a.compile(other, obs)
+    engine_a.compile(qc, obs)
+    assert pm_a.runs == 5
+
+
+def test_cache_does_not_follow_a_reused_pass_manager_id():
+    import gc
+
+    qc, obs = _shared_circuit()
+    pm = _generic_pass_manager()
+    PrimitiveEngine(StatevectorEstimator(), pass_manager=pm).compile(qc, obs)
+    del pm
+    gc.collect()
+    newer = _generic_pass_manager()
+    PrimitiveEngine(StatevectorEstimator(), pass_manager=newer).compile(qc, obs)
+    assert newer.runs == 1
+
+
+def test_uncacheable_circuits_are_transpiled_every_time():
+    from qiskit.circuit.library import UnitaryGate
+
+    w = Parameter("w")
+    qc = QuantumCircuit(1)
+    qc.append(UnitaryGate(np.eye(2)), [0])
+    qc.ry(w, 0)
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm)
+    engine.compile(qc, SparsePauliOp("Z"))
+    engine.compile(qc, SparsePauliOp("Z"))
+    assert pm.runs == 2
+
+
+def test_cache_is_bounded():
+    from qascade.execution import _primitive
+
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm)
+    w = Parameter("w")
+    count = _primitive.TRANSPILE_CACHE_SIZE + 10
+    for k in range(count):
+        qc = QuantumCircuit(1)
+        qc.ry(w, 0)
+        qc.rz(0.01 * (k + 1), 0)
+        engine.compile(qc, SparsePauliOp("Z"))
+    assert pm.runs == count
+    assert len(_primitive._TRANSPILE_CACHE) == _primitive.TRANSPILE_CACHE_SIZE
+
+
+def test_cache_is_thread_safe():
+    from concurrent.futures import ThreadPoolExecutor
+
+    qc, obs = _shared_circuit()
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        compiled = list(pool.map(lambda _: engine.compile(qc, obs), range(16)))
+    assert pm.runs == 1
+    assert all(c.isa_circuit == compiled[0].isa_circuit for c in compiled)
+    assert len({id(c.isa_circuit) for c in compiled}) == len(compiled)
+
+
+def test_failed_transpile_is_not_cached_and_does_not_block():
+    qc, obs = _shared_circuit()
+    inner = _generic_pass_manager()
+
+    class Flaky:
+        runs = 0
+
+        def run(self, circuit):
+            Flaky.runs += 1
+            if Flaky.runs == 1:
+                raise RuntimeError("boom")
+            return inner.run(circuit)
+
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=Flaky())
+    with pytest.raises(RuntimeError, match="boom"):
+        engine.compile(qc, obs)
+    engine.compile(qc, obs)
+    assert Flaky.runs == 2
+
+
+def _fixed_fit_data():
+    x = np.random.default_rng(0).uniform(-1, 1, size=(20, 3))
+    return x, np.sin(x.sum(axis=1))
+
+
+def test_learner_and_booster_usage_and_pickling_with_pass_manager():
+    import pickle
+
+    from qascade import QNNBoostRegressor, QNNRegressor
+
+    x, y = _fixed_fit_data()
+    pm = _generic_pass_manager()
+
+    def make():
+        return QNNRegressor(
+            n_qubits=3,
+            max_iter=3,
+            random_state=0,
+            estimator=StatevectorEstimator(),
+            pass_manager=pm,
+        )
+
+    learner = make().fit(x, y)
+    # Counts recorded before the cache existed.
+    assert learner.usage_ == ResourceUsage(100, 60, 2020)
+    booster = QNNBoostRegressor(weak_learner=make(), n_estimators=2, random_state=0).fit(x, y)
+    assert booster.usage_ == ResourceUsage(240, 120, 4080)
+    assert pm.runs == 1  # three fits, one transpilation
+    for model in (learner, booster):
+        blob = pickle.dumps(model)
+        assert b"_TRANSPILE_CACHE" not in blob
+        assert b"TranspileCache" not in blob
+        loaded = pickle.loads(blob)
+        loaded.attach()
+        np.testing.assert_allclose(loaded.predict(x[:3]), model.predict(x[:3]), atol=1e-9)
+
+
+def test_max_batch_size_through_a_learner_engine():
+    from qascade import QNNRegressor
+
+    x, y = _fixed_fit_data()
+    counter = CountingEstimator(StatevectorEstimator())
+    engine = PrimitiveEngine(counter, max_batch_size=16)
+    model = QNNRegressor(n_qubits=3, max_iter=2, random_state=0, estimator=engine).fit(x, y)
+    sizes = [size for call in counter.calls for size in call["sizes"]]
+    assert max(sizes) <= 16
+    assert len(sizes) > 2
+    assert counter.total_sets == model.usage_.circuit_executions
+    reference = QNNRegressor(
+        n_qubits=3, max_iter=2, random_state=0, estimator=StatevectorEstimator()
+    ).fit(x, y)
+    np.testing.assert_allclose(model.predict(x), reference.predict(x), atol=1e-9)
+    assert model.usage_ == reference.usage_

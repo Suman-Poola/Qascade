@@ -749,7 +749,10 @@ class CircuitRegressor(_BaseCircuitRegressor):
         ``random_state``.
     estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
         Execution backend: ``None`` is the built-in exact simulator, an Estimator V2 primitive
-        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is.
+        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is. To
+        send at most ``n`` parameter sets per PUB, pass
+        ``PrimitiveEngine(estimator, pass_manager=..., max_batch_size=n)`` (``pass_manager`` and
+        ``precision`` then go to the engine, not the learner).
         Shared by reference when cloned; never pickled.
     pass_manager : object with a ``run(circuit)`` method, optional
         Transpilation for an Estimator primitive (hardware needs ISA circuits). Shared by
@@ -956,7 +959,10 @@ class QNNRegressor(_BaseCircuitRegressor):
         ``random_state``.
     estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
         Execution backend: ``None`` is the built-in exact simulator, an Estimator V2 primitive
-        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is.
+        is wrapped in a :class:`~qascade.execution.PrimitiveEngine`, an engine is used as is. To
+        send at most ``n`` parameter sets per PUB, pass
+        ``PrimitiveEngine(estimator, pass_manager=..., max_batch_size=n)`` (``pass_manager`` and
+        ``precision`` then go to the engine, not the learner).
         Shared by reference when cloned; never pickled.
     pass_manager : object with a ``run(circuit)`` method, optional
         Transpilation for an Estimator primitive (hardware needs ISA circuits). Shared by

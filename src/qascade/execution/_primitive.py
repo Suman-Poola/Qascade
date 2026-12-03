@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import numbers
+import threading
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -27,6 +31,141 @@ _Float = NDArray[np.float64]
 _SHIFT = 0.5 * math.pi
 #: Name of the internal parameter vector, one element per rotation occurrence.
 INTERNAL_PREFIX = "_qascade_theta"
+
+
+#: Largest number of transpiled circuits kept; the least recently used entry is dropped first.
+TRANSPILE_CACHE_SIZE = 32
+_CACHEABLE_MODULES = (
+    "qiskit.circuit.library",
+    "qiskit.circuit.measure",
+    "qiskit.circuit.barrier",
+    "qiskit.circuit.reset",
+)
+
+
+def _structure_key(circuit: QuantumCircuit, observable: SparsePauliOp) -> tuple[Any, ...] | None:
+    """Describe, as a hashable key, everything a pass manager result depends on, or ``None``.
+
+    The key lists everything a transpilation can depend on: the registers, the global phase,
+    every instruction (class, name, numeric or symbolic parameters, qubit and clbit positions)
+    and the observable (Pauli labels and exact coefficient bytes). Parameters are identified by
+    name, because that is how compiled circuits are bound. ``None`` means "do not cache": the
+    circuit has something the key cannot describe exactly (a custom gate whose definition may
+    differ, matrix or block parameters, classical conditions or a layout).
+    """
+    if circuit.layout is not None:
+        return None
+    phase = circuit.global_phase
+    instructions: list[tuple[Any, ...]] = []
+    for item in circuit.data:
+        operation = item.operation
+        kind = getattr(operation, "base_class", type(operation))  # singleton gates
+        if not (kind.__module__ or "").startswith(_CACHEABLE_MODULES):
+            return None
+        if getattr(operation, "condition", None) is not None:
+            return None
+        params: list[tuple[str, str]] = []
+        for param in operation.params:
+            if isinstance(param, ParameterExpression):
+                params.append(("expr", str(param)))
+            elif isinstance(param, numbers.Number):
+                params.append((type(param).__name__, repr(param)))
+            else:
+                return None
+        instructions.append(
+            (
+                kind.__qualname__,
+                operation.name,
+                operation.num_qubits,
+                operation.num_clbits,
+                getattr(operation, "ctrl_state", None),
+                tuple(params),
+                tuple(circuit.find_bit(q).index for q in item.qubits),
+                tuple(circuit.find_bit(c).index for c in item.clbits),
+            )
+        )
+    return (
+        circuit.name,
+        circuit.num_qubits,
+        circuit.num_clbits,
+        tuple((r.name, r.size) for r in circuit.qregs),
+        tuple((r.name, r.size) for r in circuit.cregs),
+        str(phase) if isinstance(phase, ParameterExpression) else repr(float(phase)),
+        tuple(instructions),
+        tuple(observable.paulis.to_labels()),
+        observable.coeffs.tobytes(),
+    )
+
+
+class _TranspileCache:
+    """A small thread-safe LRU cache of transpilation results, keyed by pass manager identity.
+
+    An entry holds a weak reference to its pass manager, so the cache never keeps a pass manager
+    (or the backend inside it) alive, and a reused ``id`` cannot produce a false hit: the entry
+    is only used when the weak reference still resolves to the very same object. Results are
+    copied on the way in and out, so no caller can change what another caller receives. One
+    caller transpiles a missing entry while the others wait for it.
+    """
+
+    def __init__(self, maxsize: int) -> None:
+        self.maxsize = maxsize
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], tuple[Any, Any, Any]] = OrderedDict()
+        self._pending: dict[tuple[Any, ...], threading.Event] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_build(
+        self,
+        pass_manager: Any,
+        structure: tuple[Any, ...] | None,
+        build: Callable[[], tuple[Any, Any]],
+    ) -> tuple[Any, Any]:
+        """Return the result of ``build()``, running ``build`` at most once per key."""
+        if structure is None:
+            return build()
+        try:
+            reference = weakref.ref(pass_manager)
+        except TypeError:  # not weak-referenceable: nothing safe to key on
+            return build()
+        key = (id(pass_manager), structure)
+        while True:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry[0]() is pass_manager:
+                    self._entries.move_to_end(key)
+                    return entry[1].copy(), entry[2].copy()
+                waiting = self._pending.get(key)
+                if waiting is None:
+                    event = self._pending[key] = threading.Event()
+                    break
+            waiting.wait()
+        try:
+            isa, isa_observable = build()
+            with self._lock:
+                self._entries[key] = (reference, isa.copy(), isa_observable.copy())
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.maxsize:
+                    self._entries.popitem(last=False)
+        finally:
+            with self._lock:
+                self._pending.pop(key, None)
+            event.set()
+        return isa, isa_observable
+
+
+_TRANSPILE_CACHE = _TranspileCache(TRANSPILE_CACHE_SIZE)
+
+
+def clear_transpile_cache() -> None:
+    """Forget every cached transpiled circuit (for tests, or after changing a pass manager)."""
+    _TRANSPILE_CACHE.clear()
 
 
 def _rewrite(circuit: Any, analysis: CircuitAnalysis) -> tuple[Any, Any]:
@@ -103,11 +242,19 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
             isa = target
             isa_observable = self.observable
         else:
-            isa = pass_manager.run(target)
-            if isa.layout is not None:
-                isa_observable = self.observable.apply_layout(isa.layout)
-            else:
-                isa_observable = self.observable.apply_layout(None, isa.num_qubits)
+            mapped_observable = self.observable
+
+            def transpile() -> tuple[Any, Any]:
+                transpiled = pass_manager.run(target)
+                if transpiled.layout is not None:
+                    mapped = mapped_observable.apply_layout(transpiled.layout)
+                else:
+                    mapped = mapped_observable.apply_layout(None, transpiled.num_qubits)
+                return transpiled, mapped
+
+            isa, isa_observable = _TRANSPILE_CACHE.get_or_build(
+                pass_manager, _structure_key(target, self.observable), transpile
+            )
         self.isa_circuit = isa
         self.isa_observable = isa_observable
 
@@ -219,6 +366,10 @@ class PrimitiveEngine(ExpectationEngine):
         Applied once per compiled circuit, e.g. from
         ``qiskit.transpiler.generate_preset_pass_manager``. The observable is mapped through
         the resulting layout. Required for hardware backends that only accept ISA circuits.
+        The last 32 transpiled circuits are kept, so compiling the same circuit and observable
+        again with the same pass manager object (for example in every stage of a boosting fit)
+        reuses the result instead of transpiling again. Do not change a pass manager after
+        passing it; pass a new one instead.
     precision : float, optional
         Target precision passed as the run-level ``precision=`` argument of
         ``estimator.run``. ``None`` uses the estimator's default.
