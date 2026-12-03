@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search reaches these settings as `weak_learner__*`. Default models give identical results.
 - `QNNRegressor` and `CircuitRegressor` take `learning_rate_init` (default `None`, Adam's
   0.1) instead of `learning_rate`, as in scikit-learn's `MLPRegressor`.
+- The API reference states what is public, the stability rules before and after 1.0, and
+  what saved models promise across versions; `CONTRIBUTING.md` explains how to deprecate a
+  parameter.
 
 ### Deprecated
 

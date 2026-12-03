@@ -49,6 +49,7 @@ Loading runs a pickle, so only load files from a source you trust.
       members:
         - QNNBoostRegressor
         - QNNBoostClassifier
+        - expected_failed_checks
 
 ## Weak learners
 
@@ -65,6 +66,7 @@ Loading runs a pickle, so only load files from a source you trust.
       members:
         - save_model
         - load_model
+        - FORMAT_VERSION
 
 ## Losses
 
