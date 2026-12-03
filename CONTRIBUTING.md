@@ -72,6 +72,25 @@ See [docs/benchmarks.md](docs/benchmarks.md) for what is measured and how to rea
   library code.
 - **Design decisions:** significant choices are recorded in [DECISIONS.md](DECISIONS.md).
 
+## Deprecating a parameter
+
+Public parameters follow the rules in [docs/api.md](docs/api.md#api-stability). To deprecate a
+parameter, follow the pattern used in 0.2 (`boosting.py` and `learners.py`):
+
+- **Default:** change the default to the string `"deprecated"`, and allow that value in
+  `_parameter_constraints` with `Hidden(StrOptions({"deprecated"}))`, so it stays out of the
+  documented constraints.
+- **Warning:** when the parameter is set, warn with a `FutureWarning` that names the version it
+  was deprecated in, the version it will be removed in, and the replacement, for example
+  "The parameter learning_rate of QNNRegressor was deprecated in qascade 0.2 and will be removed
+  in 1.0. Use learning_rate_init instead."
+- **Forwarding:** keep the old parameter working until it is removed. Forward its value to the
+  replacement, and raise a `ValueError` if both are set.
+- **Docs:** add a numpydoc note to the parameter, `.. deprecated:: 0.2`, with the replacement.
+- **Tests:** check the warning with `pytest.warns(FutureWarning)`, and check the forwarded value.
+- **Changelog:** add an entry under `### Deprecated` in `CHANGELOG.md` that names the parameters
+  and the replacement.
+
 ## Pull request process
 
 1. Open an issue first for anything non-trivial, so the approach can be agreed before you write code.
