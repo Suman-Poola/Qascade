@@ -265,6 +265,7 @@ class _BaseQNNBoost(BaseEstimator):
     classes_: NDArray[Any]
     _seed_entropy: int
     _stage_reductions: FloatArray
+    _training_executions: int
     _parameter_constraints: ClassVar[dict[str, Any]] = {
         **_COMMON_CONSTRAINTS,
         "loss": [StrOptions({"squared_error", "absolute_error", "huber"}), BaseLoss],
@@ -570,6 +571,7 @@ class _BaseQNNBoost(BaseEstimator):
             self.train_score_ = np.zeros(0)
             self.oob_improvement_ = None
             self._stage_reductions = np.zeros(0)
+            self._training_executions = 0
         self._fit_stages(
             loss, template, supports_sw, has_rs, n_sub, X_tr, y_tr, sw_tr, X_va, y_va, sw_va
         )
@@ -609,6 +611,16 @@ class _BaseQNNBoost(BaseEstimator):
         if self.corrective and history is None:
             history = [np.array(weights[: m + 1]) for m in range(len(weights))]
         n_old = len(estimators)
+        # The budget counts what ``fit`` calls spend, not what ``predict`` calls made in between
+        # (learners keep counting those in their live ``usage_``). So measure the growth of the
+        # summed learner usage from here on and add it to the total of earlier fits. Models saved
+        # before this attribute existed fall back to their live total at this point.
+        live_at_start = self._total_executions(estimators)
+        prior_executions: int = getattr(self, "_training_executions", live_at_start)
+
+        def spent_in_fit() -> int:
+            return prior_executions + self._total_executions(estimators) - live_at_start
+
         train_scores: list[float] = [float(v) for v in self.train_score_]
         old_oob = self.oob_improvement_
         oob: list[float] = [float(v) for v in old_oob] if old_oob is not None else [np.nan] * n_old
@@ -632,7 +644,7 @@ class _BaseQNNBoost(BaseEstimator):
             print(f"{type(self).__name__}: fitting stages {n_old + 1}..{self.n_estimators}")
 
         for m in range(n_old, self.n_estimators):
-            spent = self._total_executions(estimators)
+            spent = spent_in_fit()
             if self.max_circuit_executions is not None and spent >= self.max_circuit_executions:
                 if self.verbose > 0:
                     print(
@@ -736,7 +748,7 @@ class _BaseQNNBoost(BaseEstimator):
                     message += f"  oob improvement {oob[-1]:.4g}"
                 print(
                     f"stage {m + 1:4d}  train loss {train_scores[-1]:.6g}{message}  "
-                    f"circuit executions {self._total_executions(estimators)}  "
+                    f"circuit executions {spent_in_fit()}  "
                     f"time {time.perf_counter() - start:.2f}s"
                 )
             if stop:
@@ -760,7 +772,8 @@ class _BaseQNNBoost(BaseEstimator):
             np.array(oob[:n_keep], dtype=np.float64) if self.subsample < 1.0 else None
         )
         self._stage_reductions = np.array(reductions[:n_keep], dtype=np.float64)
-        self.n_circuit_executions_ = self._total_executions(self.estimators_)
+        self._training_executions = spent_in_fit()
+        self.n_circuit_executions_ = self._training_executions
         usages = [
             est.usage_
             for stage in self.estimators_
@@ -1058,8 +1071,9 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
     tol : float, default=1e-4
         Minimum validation-loss improvement for early stopping.
     max_circuit_executions : int or None, default=None
-        Do not start a new stage once the learners' summed ``usage_.circuit_executions``
-        reaches this budget (learners without ``usage_`` count as zero).
+        Do not start a new stage once the circuit executions spent inside ``fit`` calls
+        (``n_circuit_executions_``) reach this budget; learners without ``usage_`` count as
+        zero. Calls to ``predict`` outside ``fit`` never count against it.
     warm_start : bool, default=False
         Keep the fitted stages and add new ones on the next ``fit``.
     n_jobs : int or None, default=None
@@ -1094,9 +1108,14 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
     feature_importances_ : ndarray of shape (n_features_in_,)
         Coarse loss-reduction importances (see the property's documentation).
     usage_ : object or None
-        Sum of the learners' ``usage_`` resource counters, if they have one.
+        Sum of the learners' ``usage_`` resource counters as of the end of the last ``fit``,
+        if they have one. Learners count executions made by ``predict`` too, so this includes
+        predictions made before that ``fit`` and can exceed ``n_circuit_executions_``.
     n_circuit_executions_ : int
-        Total hardware-equivalent circuit executions of all learners.
+        Circuit executions spent inside ``fit`` calls, accumulated across ``warm_start``
+        fits: learner training plus the predictions the booster makes while fitting. It
+        excludes ``predict`` calls outside ``fit`` and is the quantity
+        ``max_circuit_executions`` limits.
     loss_ : BaseLoss
         The fitted loss object.
     n_features_in_ : int
@@ -1286,8 +1305,9 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     tol : float, default=1e-4
         Minimum validation-loss improvement for early stopping.
     max_circuit_executions : int or None, default=None
-        Do not start a new stage once the learners' summed ``usage_.circuit_executions``
-        reaches this budget (learners without ``usage_`` count as zero).
+        Do not start a new stage once the circuit executions spent inside ``fit`` calls
+        (``n_circuit_executions_``) reach this budget; learners without ``usage_`` count as
+        zero. Calls to ``predict`` outside ``fit`` never count against it.
     warm_start : bool, default=False
         Keep the fitted stages and add new ones on the next ``fit``.
     n_jobs : int or None, default=None
@@ -1324,9 +1344,14 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     feature_importances_ : ndarray of shape (n_features_in_,)
         Coarse loss-reduction importances (see the property's documentation).
     usage_ : object or None
-        Sum of the learners' ``usage_`` resource counters, if they have one.
+        Sum of the learners' ``usage_`` resource counters as of the end of the last ``fit``,
+        if they have one. Learners count executions made by ``predict`` too, so this includes
+        predictions made before that ``fit`` and can exceed ``n_circuit_executions_``.
     n_circuit_executions_ : int
-        Total hardware-equivalent circuit executions of all learners.
+        Circuit executions spent inside ``fit`` calls, accumulated across ``warm_start``
+        fits: learner training plus the predictions the booster makes while fitting. It
+        excludes ``predict`` calls outside ``fit`` and is the quantity
+        ``max_circuit_executions`` limits.
     loss_ : BaseLoss
         The fitted loss object.
     n_features_in_ : int

@@ -180,8 +180,11 @@ After fitting, `model.n_circuit_executions_` holds the total and `model.usage_` 
 `ResourceUsage` with the breakdown. Predicting also runs circuits on hardware, and a learner's
 `usage_` keeps counting during `predict`.
 
-Set `max_circuit_executions` to stop boosting before a stage starts once the total reaches the
-budget. A budget of zero gives a zero-stage model that predicts the baseline.
+Set `max_circuit_executions` to stop boosting before a stage starts once the executions spent
+inside `fit` reach the budget. `n_circuit_executions_` is that figure: learner training plus the
+predictions the booster makes while fitting, accumulated across `warm_start` fits. Your own
+`predict` calls between fits do not count against the budget, although they raise the learners'
+counters (and so `usage_` after the next fit). A budget of zero gives a zero-stage model that predicts the baseline.
 
 ```python
 from qascade import QNNBoostClassifier, QNNRegressor

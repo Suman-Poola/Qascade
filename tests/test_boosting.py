@@ -32,6 +32,14 @@ class CountingRegressor(RegressorMixin, BaseEstimator):
         return self.model_.predict(X)
 
 
+class PredictCountingRegressor(CountingRegressor):
+    """Like CountingRegressor, but every predict call adds to the learner's usage_."""
+
+    def predict(self, X):
+        self.usage_ = self.usage_ + ResourceUsage(circuit_executions=self.cost)
+        return super().predict(X)
+
+
 @pytest.fixture(scope="module")
 def regression_data():
     X, y = make_regression(n_samples=200, n_features=4, noise=5.0, random_state=0)
@@ -171,6 +179,82 @@ def test_max_circuit_executions(regression_data):
     assert zero.usage_ is None
     np.testing.assert_allclose(zero.predict(X[:3]), np.mean(y))
     assert list(zero.staged_predict(X[:3])) == []
+
+
+def _warm_booster(**kwargs):
+    # A stage costs 10 (fit) plus 10 (the booster's own predict in the line search). A warm
+    # fit also re-predicts the k old stages, 10 each.
+    params = {
+        "weak_learner": PredictCountingRegressor(cost=10),
+        "warm_start": True,
+        "random_state": 0,
+    }
+    return QNNBoostRegressor(**{**params, **kwargs})
+
+
+def test_budget_ignores_predict_between_warm_fits(regression_data):
+    X, y = regression_data
+    model = _warm_booster(n_estimators=2, max_circuit_executions=130).fit(X, y)
+    assert model.n_circuit_executions_ == 40
+    for _ in range(20):
+        model.predict(X)
+    model.set_params(n_estimators=6).fit(X, y)
+    # Spent before stage 6 is 40 + 20 (recompute) + 3 * 20 = 120 < 130, so stage 6 starts,
+    # even though the 20 predicts added 400 to the learners' live usage.
+    assert model.n_estimators_ == 6
+    assert model.n_circuit_executions_ == 140
+    assert model.usage_.circuit_executions == 140 + 20 * 2 * 10
+
+
+def test_training_total_accumulates_and_usage_stays_live(regression_data):
+    X, y = regression_data
+    model = _warm_booster(n_estimators=2).fit(X, y)
+    assert model.n_circuit_executions_ == model.usage_.circuit_executions == 40
+    model.predict(X)  # two stages, 10 each, on the learners' own counters
+    assert model.n_circuit_executions_ == 40
+    model.set_params(n_estimators=3).fit(X, y)
+    assert model.n_circuit_executions_ == 40 + 40  # fit 2 -> 3: recompute 20 + stage 20
+    # usage_ is the learners' summed counters as of the end of this fit: it includes the
+    # earlier predict (20), which n_circuit_executions_ does not.
+    assert model.usage_.circuit_executions == 80 + 20
+    model.predict(X)
+    assert model.n_circuit_executions_ == 80
+    assert sum(est.usage_.circuit_executions for st in model.estimators_ for est in st) == 130
+
+
+def test_zero_budget_with_warm_start_and_predicts(regression_data):
+    X, y = regression_data
+    model = _warm_booster(n_estimators=3, max_circuit_executions=0).fit(X, y)
+    assert model.n_estimators_ == 0
+    assert model.n_circuit_executions_ == 0
+    model.predict(X)
+    model.fit(X, y)
+    assert model.n_estimators_ == 0
+
+
+def test_reload_then_warm_start_keeps_training_total(regression_data, tmp_path):
+    from qascade.serialization import load_model, save_model
+
+    X, y = regression_data
+    model = _warm_booster(n_estimators=2).fit(X, y)
+    model.predict(X)
+    save_model(model, tmp_path / "m.zip")
+    loaded = load_model(tmp_path / "m.zip")
+    np.testing.assert_allclose(loaded.predict(X[:5]), model.predict(X[:5]))
+    assert loaded.n_circuit_executions_ == 40
+    loaded.set_params(n_estimators=3).fit(X, y)
+    assert loaded.n_circuit_executions_ == 80
+
+
+def test_model_without_training_total_attribute_still_continues(regression_data):
+    # Models pickled before the training total existed fall back to their live usage.
+    X, y = regression_data
+    model = _warm_booster(n_estimators=2).fit(X, y)
+    live = model.usage_.circuit_executions
+    del model._training_executions
+    model.set_params(n_estimators=3).fit(X, y)
+    assert model.n_estimators_ == 3
+    assert model.n_circuit_executions_ > live
 
 
 def test_learner_without_usage_counts_as_zero(regression_data):
