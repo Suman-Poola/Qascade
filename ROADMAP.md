@@ -206,7 +206,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
   - done: tutorials (a first model, running on IBM hardware, custom circuits, and classical
     baselines), a background page drawn from the design memo, an FAQ, and an examples
     gallery with four scripts, all run by the documentation tests;
-  - an Examples section for every public method.
+  - an Examples section for every public method: done outside `qascade.execution`, which follows
+    once the Rust engine is merged.
 - **JOSS paper.** JOSS expects about six months of public development history, so the earliest
   submission is about mid-May 2027.
 

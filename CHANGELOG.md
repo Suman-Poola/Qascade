@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every public class, function and method outside `qascade.execution` has a runnable Examples
+  section in its docstring; `tests/test_doctests.py` runs them and fails when one is missing.
 - `QascadeError`, `NotSupportedError` and `BudgetExceededError` are exported from `qascade`, and
   the API reference states the deprecation policy that applies from 1.0. A test keeps the
   reference's table of public names equal to each module's `__all__`.
