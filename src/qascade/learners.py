@@ -281,7 +281,7 @@ def _weight_frequency(circuit: Any, parameters: tuple[Any, ...], n_features: int
                 f"the non-integer slope {rotation.coefficient} in a weight. {advice}"
             )
         degree[rotation.parameter_index] += round(slope)
-    return 2 * max(1, int(degree.max(initial=0)))
+    return 2 * max(1, int(np.max(degree, initial=0.0)))
 
 
 class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):

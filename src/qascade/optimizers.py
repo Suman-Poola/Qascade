@@ -754,7 +754,8 @@ def _minimize_trigonometric(samples: FloatArray) -> tuple[float, float]:
     grid = step * np.arange(size)
     values = value(grid)
     is_local = (values <= np.roll(values, 1)) & (values <= np.roll(values, -1))
-    best_t, best_value = float(grid[int(np.argmin(values))]), float(values.min())
+    lowest = int(np.argmin(values))
+    best_t, best_value = float(grid[lowest]), float(values[lowest])
     for index in np.flatnonzero(is_local):
         centre = float(grid[index])
         refined = _scipy_optimize.minimize_scalar(
