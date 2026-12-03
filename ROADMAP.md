@@ -137,8 +137,8 @@ Models:
 - **In progress. Losses:** quantile and Poisson.
 - **In progress. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Optimisers:** learning-rate schedules, gradient clipping, and Rotosolve-style sequential
-  minimisation, which needs no learning rate. Done: schedules and clipping for Adam. In
-  progress: sequential minimisation.
+  minimisation, which needs no learning rate. Done: schedules and clipping for Adam, and
+  sequential minimisation (`SequentialMinimizer`).
 
 ## 0.4: a Rust engine
 

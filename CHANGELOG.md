@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SequentialMinimizer` (`optimizer="sequential"`, alias `"rotosolve"`), a gradient-free
+  optimiser with no learning rate. For one weight at a time it reconstructs the loss from
+  `2K + 1` evaluations and moves to its minimum. The learners set `frequency="auto"` from
+  the circuit, which is exact when QCNN weights are shared across several rotations.
 - ZZ and IQP feature maps (`zz_feature_map`, `iqp_feature_map`, names `"zz"` and `"iqp"`).
   The products of features are computed before the circuit, through a
   `metadata["feature_transform"]` hook (`PairwiseProducts`); the ZZ map matches Qiskit's.
