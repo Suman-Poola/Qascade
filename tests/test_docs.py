@@ -7,15 +7,31 @@ directly before its opening fence is ``<!-- docs-test: skip -->``.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-DOC_FILES = ["README.md", "docs/index.md", "docs/installation.md", "docs/user-guide.md"]
+DOC_FILES = [
+    "README.md",
+    "docs/index.md",
+    "docs/installation.md",
+    "docs/user-guide.md",
+    "docs/tutorials/first-model.md",
+    "docs/tutorials/ibm-hardware.md",
+    "docs/tutorials/custom-circuits.md",
+    "docs/tutorials/classical-baselines.md",
+]
 SKIP_MARKER = "<!-- docs-test: skip -->"
 # Files whose blocks take more than ~20 s in total.
-SLOW_FILES = {"README.md", "docs/user-guide.md"}
+SLOW_FILES = {
+    "README.md",
+    "docs/user-guide.md",
+    "docs/tutorials/ibm-hardware.md",
+}
 
 
 def extract_blocks(text: str) -> list[tuple[int, str]]:
@@ -65,3 +81,23 @@ def test_doc_code_blocks_run(doc: str, tmp_path: Path, monkeypatch: pytest.Monke
             raise AssertionError(
                 f"{doc}: code block starting at line {line} failed: {exc!r}"
             ) from exc
+
+
+EXAMPLES = sorted((ROOT / "examples").glob("*.py"))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("script", EXAMPLES, ids=lambda p: p.name)
+def test_example_script_runs(script: Path, tmp_path: Path) -> None:
+    """Each script in examples/ runs to completion (the figure goes next to the script)."""
+    env = {**os.environ, "MPLBACKEND": "Agg", "PYTHONIOENCODING": "utf-8"}
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
