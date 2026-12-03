@@ -358,7 +358,6 @@ with Session(backend=backend) as session:
 with Session(backend=backend) as session:
     estimator = EstimatorV2(mode=session)
     model = load_model(path, estimator=estimator, pass_manager=pm)
-    model.weak_learner.attach(estimator=estimator, pass_manager=pm)
     model.set_params(warm_start=True, n_estimators=2)
     model.fit(X, y, monitor=Checkpoint(path))
     print(model.n_estimators_, model.n_circuit_executions_)
@@ -399,16 +398,15 @@ with Session(backend=backend) as session:
     model.fit(X, y, monitor=Checkpoint(path))
 ```
 
-Resume in a new session. Loading the checkpoint re-attaches the fitted stages, but not the
-`weak_learner` parameter, which is the template for the stages still to fit. Attach it too, or
-the warm-start fit fails because the template has no backend.
+Resume in a new session. Loading the checkpoint with `estimator` and `pass_manager` attaches
+them to the fitted stages and to the `weak_learner` template that the remaining stages are
+cloned from.
 
 <!-- docs-test: skip -->
 ```python
 with Session(backend=backend) as session:
     estimator = EstimatorV2(mode=session)
     model = load_model(path, estimator=estimator, pass_manager=pm)
-    model.weak_learner.attach(estimator=estimator, pass_manager=pm)
     model.set_params(warm_start=True, n_estimators=20)
     model.fit(X, y, monitor=Checkpoint(path))
 ```
