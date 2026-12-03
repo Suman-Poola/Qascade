@@ -314,6 +314,134 @@ while developing, and the circuit-execution count to plan hardware runs. Circuit
 that are not Pauli rotations need the `"spsa"` optimiser, and Qascade says so in its error
 message.
 
+### Sessions and batch mode
+
+IBM Runtime groups jobs in two ways, and the choice depends on whether the jobs depend on each
+other.
+
+- Use a `Session` for iterative fitting. Each optimiser step needs the result of the previous
+  one, so the jobs form a chain. Qiskit describes a session as a group of iterative calls, and
+  the scheduler prioritises the jobs after the first one in it.
+- Use a `Batch` for independent jobs, such as predicting many rows or fitting several
+  independent models. Qiskit describes batch jobs as independent, with classical compilation
+  run in parallel and little delay between jobs.
+
+Qascade needs no code of its own for either. Pass `EstimatorV2(mode=session)` or
+`EstimatorV2(mode=batch)` as the learner's `estimator`. A session also works with fake backends
+in local testing mode, so the first example below runs without an account. The IBM examples
+after it differ only in how the backend is chosen, and are skipped by the documentation tests.
+
+```python
+from pathlib import Path
+
+from qiskit.transpiler import generate_preset_pass_manager
+from qiskit_ibm_runtime import Batch, EstimatorV2, Session
+from qiskit_ibm_runtime.fake_provider import FakeManilaV2
+from qascade import QNNBoostClassifier, QNNRegressor, load_model
+from qascade.callbacks import Checkpoint
+from sklearn.datasets import make_moons
+
+backend = FakeManilaV2()  # local testing mode: no account and no network
+pm = generate_preset_pass_manager(optimization_level=1, backend=backend, seed_transpiler=0)
+X, y = make_moons(4, noise=0.2, random_state=0)
+path = Path("run.qascade")
+
+with Session(backend=backend) as session:
+    learner = QNNRegressor(
+        n_qubits=2, max_iter=1, random_state=0, precision=0.05,
+        estimator=EstimatorV2(mode=session), pass_manager=pm,
+    )
+    model = QNNBoostClassifier(weak_learner=learner, n_estimators=1, random_state=0)
+    model.fit(X, y, monitor=Checkpoint(path))
+
+# A new session, for example after the first one ended early.
+with Session(backend=backend) as session:
+    estimator = EstimatorV2(mode=session)
+    model = load_model(path, estimator=estimator, pass_manager=pm)
+    model.weak_learner.attach(estimator=estimator, pass_manager=pm)
+    model.set_params(warm_start=True, n_estimators=2)
+    model.fit(X, y, monitor=Checkpoint(path))
+    print(model.n_estimators_, model.n_circuit_executions_)
+
+with Batch(backend=backend) as batch:
+    model.attach(estimator=EstimatorV2(mode=batch), pass_manager=pm)
+    print(model.predict(X))
+```
+
+On IBM hardware, the first part of the workflow is a fit inside one session, with a checkpoint
+after every stage. If the session ends before the fit does (its time limit, a cancellation or
+an error), the checkpoint holds every stage that finished.
+
+<!-- docs-test: skip -->
+```python
+from pathlib import Path
+
+from qiskit.transpiler import generate_preset_pass_manager
+from qiskit_ibm_runtime import Batch, EstimatorV2, QiskitRuntimeService, Session
+from qascade import QNNBoostClassifier, QNNRegressor, load_model
+from qascade.callbacks import Checkpoint
+from sklearn.datasets import make_moons
+
+service = QiskitRuntimeService()  # uses the account saved with save_account()
+backend = service.least_busy(operational=True, simulator=False, min_num_qubits=4)
+pm = generate_preset_pass_manager(optimization_level=1, backend=backend)
+X, y = make_moons(100, noise=0.2, random_state=0)
+path = Path("run.qascade")
+
+with Session(backend=backend) as session:
+    learner = QNNRegressor(
+        n_qubits=4, max_iter=5, random_state=0, precision=0.05,
+        estimator=EstimatorV2(mode=session), pass_manager=pm,
+    )
+    model = QNNBoostClassifier(
+        weak_learner=learner, n_estimators=20, max_circuit_executions=50_000, random_state=0
+    )
+    model.fit(X, y, monitor=Checkpoint(path))
+```
+
+Resume in a new session. Loading the checkpoint re-attaches the fitted stages, but not the
+`weak_learner` parameter, which is the template for the stages still to fit. Attach it too, or
+the warm-start fit fails because the template has no backend.
+
+<!-- docs-test: skip -->
+```python
+with Session(backend=backend) as session:
+    estimator = EstimatorV2(mode=session)
+    model = load_model(path, estimator=estimator, pass_manager=pm)
+    model.weak_learner.attach(estimator=estimator, pass_manager=pm)
+    model.set_params(warm_start=True, n_estimators=20)
+    model.fit(X, y, monitor=Checkpoint(path))
+```
+
+Batch mode suits prediction, because every row is an independent expectation value, and the
+primitive engine sends them as a set of jobs. Attach a batch to the fitted model:
+
+<!-- docs-test: skip -->
+```python
+X_new, _ = make_moons(1000, noise=0.2, random_state=1)
+with Batch(backend=backend) as batch:
+    model.attach(estimator=EstimatorV2(mode=batch), pass_manager=pm)
+    proba = model.predict_proba(X_new)
+```
+
+Practical notes:
+
+- `precision` maps to shots. The Estimator takes it as a run-level argument, and IBM Runtime
+  uses `ceil(1 / precision**2)` shots for each expectation value, so `precision=0.05` gives 400
+  shots and a smaller value costs more.
+- `max_circuit_executions` bounds the cost. Boosting does not start a new stage once the
+  executions spent in `fit` reach the budget, so the last stage can go past it by one stage.
+  `usage_` on each learner and `n_circuit_executions_` on the booster count hardware-equivalent
+  executions (see "Budgets"), not shots or seconds. To estimate a run, fit a small version on
+  a fake backend and read `usage_.as_dict()`.
+- Leave `n_jobs` at `None` with a hardware session. The boosters use joblib threads to fit the
+  outputs of a multi-class classifier and to predict over stages, so several threads would
+  submit jobs to the same session at once. Qascade does not lock the estimator (its only lock
+  guards the usage counters), and the Qiskit Runtime sources installed with this version do not
+  document that one session accepts concurrent submissions. For many independent jobs, use
+  `Batch` as above, which Qiskit documents as the faster way to run them. The built-in engine
+  gives the same results for any `n_jobs`.
+
 ## Saving and loading
 
 ```python
