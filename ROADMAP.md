@@ -86,8 +86,7 @@ Speed, without compiled code yet:
   - It is slower on small batches, so it is used only when the batch is much larger than 2^n.
 - ~~**Limit BLAS threads during `fit`**~~ with `threadpoolctl`. Dropped: implemented and measured
   in December 2026, it gave no gain, even with threaded multiclass fits (decision 44).
-- **Smaller items:** scalar angles for trainable rotations, fewer temporary arrays, and reuse of
-  compiled circuits across stages.
+- **Smaller items:** scalar angles for trainable rotations, and fewer temporary arrays.
 
 ## 0.3: hardware runs and more models
 
@@ -104,6 +103,9 @@ Hardware:
   these backends are tested at engine level only.
 - **Profile the Estimator-primitive path.** Its parameter-shift gradients cost two circuits per
   rotation per sample.
+- **Transpile once per fit.** Reuse the compiled and transpiled circuit across boosting stages.
+  On the simulator, compiling is only 1–7% of a fit, but transpiling for a device repeats for
+  every stage.
 
 Models:
 
