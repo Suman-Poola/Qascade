@@ -49,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n_iter_no_change`, instead of passing on scikit-learn's message.
 - `examples/demo.py` writes its figure next to the script instead of relative to the current
   directory.
+- `max_circuit_executions` and `n_circuit_executions_` count only the circuit executions spent
+  inside `fit` calls, accumulated across `warm_start` fits, so `predict` calls between fits
+  no longer use up the budget. Stages discarded by early stopping now count as spent.
 
 ## [0.1.0rc1] - 2026-12-01
 
