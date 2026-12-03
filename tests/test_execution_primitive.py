@@ -126,6 +126,20 @@ def test_shared_parameters_wrt_subsets_and_explicit_order():
         np.testing.assert_allclose(v, exact.expectation(x), atol=1e-10)
 
 
+def test_weighted_gradient_default_implementation():
+    qc, obs = _shared_circuit()
+    rng = np.random.default_rng(2)
+    x = rng.uniform(-3, 3, size=(5, 3))
+    weights = rng.normal(size=5)
+    primitive = PrimitiveEngine(StatevectorEstimator()).compile(qc, obs)
+    reference = PrimitiveEngine(StatevectorEstimator()).compile(qc, obs)
+    value, grad = primitive.value_and_weighted_gradient(x, [0, 2], lambda out: weights)
+    v2, jac = reference.value_and_gradient(x, [0, 2])
+    np.testing.assert_allclose(value, v2, atol=1e-12)
+    np.testing.assert_allclose(grad, weights @ jac, atol=1e-12)
+    assert primitive.usage == reference.usage
+
+
 # --------------------------------------------------------------------------- accounting
 
 

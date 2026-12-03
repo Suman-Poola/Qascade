@@ -23,7 +23,7 @@ from sklearn.utils.estimator_checks import parametrize_with_checks
 from qascade import learners
 from qascade.circuits import angle_feature_map, build_qcnn, qcnn_ansatz
 from qascade.exceptions import NotSupportedError, QascadeError
-from qascade.execution import StatevectorEngine
+from qascade.execution import StatevectorEngine, _statevector
 from qascade.learners import CircuitRegressor, QNNRegressor, _WeightedMSE
 from qascade.optimizers import SPSA, Adam
 
@@ -831,3 +831,21 @@ def test_pickle_from_before_clip_inputs_loads_as_false() -> None:
     assert old.get_params()["clip_inputs"] is False
     np.testing.assert_array_equal(old.predict(X), model.predict(X))
     assert clone(old).clip_inputs is False
+
+
+@pytest.mark.parametrize("batch_size", [None, 40])
+def test_fit_with_batch_collapse_matches_per_row_fit(batch_size, monkeypatch):
+    rng = np.random.default_rng(5)
+    X = rng.uniform(-1, 1, size=(120, 3))
+    y = np.sin(2 * X[:, 0]) + 0.3 * X[:, 1]
+    sw = rng.uniform(0.5, 2.0, size=120)
+
+    def fit(factor):
+        monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", factor)
+        model = QNNRegressor(n_qubits=3, max_iter=8, batch_size=batch_size, random_state=0)
+        return model.fit(X, y, sample_weight=sw)
+
+    collapsed, per_row = fit(0.0), fit(1e18)
+    np.testing.assert_allclose(collapsed.weights_, per_row.weights_, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(collapsed.predict(X), per_row.predict(X), rtol=0, atol=1e-8)
+    assert collapsed.usage_ == per_row.usage_

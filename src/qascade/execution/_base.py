@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
@@ -215,14 +215,74 @@ class CompiledCircuit(ABC):
         where ``G`` is the number of gate occurrences whose angle depends on a parameter in
         ``wrt``.
         """
+        return self._gradient_call(values, wrt, None)
+
+    def value_and_weighted_gradient(
+        self,
+        values: ArrayLike,
+        wrt: Sequence[int],
+        row_weights: Callable[[NDArray[np.float64]], ArrayLike],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate expectation values and a weighted sum of their gradients.
+
+        Training needs ``sum_i c_i d<O>_i/dw`` with row weights ``c_i`` that depend on the
+        expectation values themselves (the loss residuals), not the full per-row Jacobian. This
+        method returns ``(out, row_weights(out) @ jacobian)``; an engine may compute the
+        weighted sum without ever forming the Jacobian. The statevector engine, for example,
+        replaces the rows by the eigenvectors of ``sum_i c_i |psi_i><psi_i|`` when the rows
+        differ only before the first trainable gate.
+
+        Parameters
+        ----------
+        values : array-like of shape (n, num_parameters)
+            One parameter set per row, columns ordered as :attr:`parameters`.
+        wrt : sequence of int
+            The parameter columns to differentiate with respect to, without repeats.
+        row_weights : callable
+            Maps the expectation values, an array of shape ``(n,)``, to the row weights
+            ``c``, an array of shape ``(n,)``.
+
+        Returns
+        -------
+        values : numpy.ndarray of shape (n,)
+            The expectation values.
+        gradient : numpy.ndarray of shape (len(wrt),)
+            ``sum_i c_i * d<O>_i / d(parameter wrt[k])`` in the order of ``wrt``.
+
+        Raises
+        ------
+        NotSupportedError
+            If the circuit contains a gate for which this engine cannot compute gradients.
+        ValueError
+            If ``values`` or ``wrt`` is invalid, or ``row_weights`` returns the wrong shape.
+
+        Notes
+        -----
+        Usage is counted exactly as for :meth:`value_and_gradient` with the same ``values`` and
+        ``wrt``: any shortcut is a simulation detail, and the hardware-equivalent cost of the
+        per-row gradients is unchanged.
+        """
+        return self._gradient_call(values, wrt, row_weights)
+
+    def _gradient_call(
+        self,
+        values: ArrayLike,
+        wrt: Sequence[int],
+        row_weights: Callable[[NDArray[np.float64]], ArrayLike] | None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Shared body of the gradient entry points; ``row_weights=None`` returns the Jacobian."""
         x = self._check_values(values)
         columns = self._check_wrt(wrt)
         if not self.supports_gradient:
             raise NotSupportedError(self._gradient_unsupported_message())
         n = x.shape[0]
         if n == 0:
-            return np.zeros(0, dtype=np.float64), np.zeros((0, len(columns)), dtype=np.float64)
-        value, gradient = self._value_and_gradient(x, columns)
+            shape = (0, len(columns)) if row_weights is None else (len(columns),)
+            return np.zeros(0, dtype=np.float64), np.zeros(shape, dtype=np.float64)
+        if row_weights is None:
+            value, gradient = self._value_and_gradient(x, columns)
+        else:
+            value, gradient = self._value_and_weighted_gradient(x, columns, row_weights)
         value = np.asarray(value, dtype=np.float64)
         gradient = np.asarray(gradient, dtype=np.float64)
         shifted = int(self._shift_counts[list(columns)].sum()) if columns else 0
@@ -244,6 +304,33 @@ class CompiledCircuit(ABC):
         self, values: NDArray[np.float64], wrt: tuple[int, ...]
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Compute values and gradients for validated inputs, n >= 1."""
+
+    def _value_and_weighted_gradient(
+        self,
+        values: NDArray[np.float64],
+        wrt: tuple[int, ...],
+        row_weights: Callable[[NDArray[np.float64]], ArrayLike],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Weighted gradient for validated inputs, n >= 1; engines may override.
+
+        The default computes the full Jacobian with :meth:`_value_and_gradient`.
+        """
+        value, jacobian = self._value_and_gradient(values, wrt)
+        weights = self._check_row_weights(row_weights, value)
+        return value, weights @ np.asarray(jacobian, dtype=np.float64)
+
+    @staticmethod
+    def _check_row_weights(
+        row_weights: Callable[[NDArray[np.float64]], ArrayLike], value: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Call ``row_weights`` on the expectation values and validate its result."""
+        value = np.asarray(value, dtype=np.float64)
+        weights = np.asarray(row_weights(value), dtype=np.float64)
+        if weights.shape != value.shape:
+            raise ValueError(
+                f"row_weights must return an array of shape {value.shape}; got {weights.shape}."
+            )
+        return weights
 
     def _gradient_unsupported_message(self) -> str:
         return (

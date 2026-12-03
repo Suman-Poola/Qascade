@@ -213,12 +213,14 @@ class _WeightedMSE:
 
     def value_and_gradient(self, weights: FloatArray) -> tuple[float, FloatArray]:
         """Return the loss on the current mini-batch and its gradient in the weights."""
-        out, jac = self.compiled.value_and_gradient(self._values(weights), self.wrt)
         sw = self.sample_weight[self.rows]
-        residual = out - self.target[self.rows]
+        target = self.target[self.rows]
         total = sw.sum()
+        out, gradient = self.compiled.value_and_weighted_gradient(
+            self._values(weights), self.wrt, lambda out: (2.0 / total) * sw * (out - target)
+        )
+        residual = out - target
         value = float(np.dot(sw, residual * residual) / total)
-        gradient = (2.0 / total) * ((sw * residual) @ jac)
         return value, np.asarray(gradient, dtype=np.float64)
 
 

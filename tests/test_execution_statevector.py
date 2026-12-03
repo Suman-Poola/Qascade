@@ -10,6 +10,7 @@ from qiskit.circuit import Parameter, ParameterVector, QuantumCircuit
 from qiskit.circuit.library import Initialize, UnitaryGate
 from qiskit.quantum_info import SparsePauliOp, Statevector, random_unitary
 
+from qascade.circuits import build_qcnn
 from qascade.exceptions import NotSupportedError
 from qascade.execution import ResourceUsage, StatevectorEngine, _statevector
 from qascade.execution._analysis import analyze_circuit
@@ -472,6 +473,156 @@ def test_batch_constant_angles_match_per_sample_path(num_qubits, monkeypatch):
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
     expected = reference_values(qc, obs, compiled.parameters, x)
     np.testing.assert_allclose(fast[0], expected, rtol=0, atol=1e-10)
+
+
+# --------------------------------------------------------------------------- batch collapse
+
+
+def _qcnn_compiled(num_qubits, max_batch_size=None):
+    qc, features, weights, obs = build_qcnn(num_qubits)
+    params = [*features, *weights]
+    engine = StatevectorEngine(max_batch_size=max_batch_size)
+    return engine.compile(qc, obs, params), len(features), len(weights)
+
+
+def _qcnn_values(rng, n_rows, n_features, n_weights):
+    values = np.empty((n_rows, n_features + n_weights))
+    values[:, :n_features] = rng.uniform(-3, 3, size=(n_rows, n_features))
+    values[:, n_features:] = rng.normal(size=n_weights)
+    return values
+
+
+def _weighted(compiled, values, wrt, weights, mode, monkeypatch):
+    """Weighted gradient with collapse forced on ("collapse") or off ("rows")."""
+    factor = 0.0 if mode == "collapse" else 1e18
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", factor)
+    return compiled.value_and_weighted_gradient(values, wrt, lambda out: weights)
+
+
+def _collapse_used(compiled, values, wrt):
+    position, needed = compiled._needed(tuple(wrt))
+    return compiled._can_collapse(values, position, needed, _statevector._constant_columns(values))
+
+
+@pytest.mark.parametrize("num_qubits", [3, 4, 5, 6, 7])
+@pytest.mark.parametrize("max_batch_size", [1, 5, None])
+def test_batch_collapse_matches_per_row_path(num_qubits, max_batch_size, monkeypatch):
+    rng = np.random.default_rng(700 + num_qubits)
+    compiled, n_features, n_weights = _qcnn_compiled(num_qubits, max_batch_size)
+    wrt = list(range(n_features, n_features + n_weights))
+    dim = 2**num_qubits
+    for n_rows in (3, dim // 2 + 1, 2 * dim + 3):  # below and above the threshold
+        values = _qcnn_values(rng, n_rows, n_features, n_weights)
+        weights = rng.normal(size=n_rows)
+        weights[rng.random(n_rows) < 0.2] = 0.0  # zeros as well as negative weights
+        v1, g1 = _weighted(compiled, values, wrt, weights, "collapse", monkeypatch)
+        v2, g2 = _weighted(compiled, values, wrt, weights, "rows", monkeypatch)
+        np.testing.assert_array_equal(v1, v2)
+        np.testing.assert_allclose(g1, g2, rtol=0, atol=1e-10)
+        _, jac = compiled.value_and_gradient(values, wrt)
+        np.testing.assert_allclose(g1, weights @ jac, rtol=0, atol=1e-10)
+
+
+def test_batch_collapse_edge_weights(monkeypatch):
+    rng = np.random.default_rng(710)
+    compiled, n_features, n_weights = _qcnn_compiled(4)
+    wrt = list(range(n_features, n_features + n_weights))
+    values = _qcnn_values(rng, 40, n_features, n_weights)
+    _, g = _weighted(compiled, values, wrt, np.zeros(40), "collapse", monkeypatch)
+    np.testing.assert_array_equal(g, np.zeros(n_weights))
+    # Identical rows give a rank-one density matrix: most eigenvalues are dropped.
+    same = np.repeat(values[:1], 40, axis=0)
+    weights = rng.normal(size=40)
+    _, g1 = _weighted(compiled, same, wrt, weights, "collapse", monkeypatch)
+    _, g2 = _weighted(compiled, same, wrt, weights, "rows", monkeypatch)
+    np.testing.assert_allclose(g1, g2, rtol=0, atol=1e-10)
+    # A subset of the weights, and no wrt at all.
+    sub = wrt[1:4]
+    _, g1 = _weighted(compiled, values, sub, weights, "collapse", monkeypatch)
+    _, g2 = _weighted(compiled, values, sub, weights, "rows", monkeypatch)
+    np.testing.assert_allclose(g1, g2, rtol=0, atol=1e-10)
+    _, g = _weighted(compiled, values, [], weights, "collapse", monkeypatch)
+    assert g.shape == (0,)
+
+
+def test_batch_collapse_dispatch_rule(monkeypatch):
+    rng = np.random.default_rng(711)
+    compiled, n_features, n_weights = _qcnn_compiled(4)
+    wrt = list(range(n_features, n_features + n_weights))
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 2.0)
+    small = _qcnn_values(rng, 2 * 16 - 1, n_features, n_weights)
+    large = _qcnn_values(rng, 2 * 16, n_features, n_weights)
+    assert not _collapse_used(compiled, small, wrt)
+    assert _collapse_used(compiled, large, wrt)
+    # Non-constant weight columns fall back.
+    varying = large.copy()
+    varying[:, n_features] = rng.normal(size=len(varying))
+    assert not _collapse_used(compiled, varying, wrt)
+    _, g1 = compiled.value_and_weighted_gradient(varying, wrt, lambda out: np.ones_like(out))
+    _, jac = compiled.value_and_gradient(varying, wrt)
+    np.testing.assert_allclose(g1, jac.sum(axis=0), rtol=0, atol=1e-10)
+    # Feature columns constant too: still fine.
+    assert _collapse_used(compiled, np.repeat(large[:1], 40, axis=0), wrt)
+
+
+def test_batch_collapse_falls_back_for_reuploaded_data(monkeypatch):
+    rng = np.random.default_rng(712)
+    x = Parameter("x")
+    w = ParameterVector("w", 2)
+    obs = SparsePauliOp(["ZZI", "IXX"])
+    qc = QuantumCircuit(3)
+    qc.ry(x, 0)
+    qc.ry(w[0], 1)
+    qc.cx(0, 1)
+    qc.rx(x, 2)  # data rotation after a trainable rotation
+    qc.rzz(w[1], 1, 2)
+    compiled = StatevectorEngine().compile(qc, obs, [x, *w])
+    values = np.column_stack([rng.uniform(-3, 3, 50), np.full(50, 0.4), np.full(50, -0.7)])
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 0.0)
+    assert not _collapse_used(compiled, values, [1, 2])
+    weights = rng.normal(size=50)
+    v, g = compiled.value_and_weighted_gradient(values, [1, 2], lambda out: weights)
+    v2, jac = compiled.value_and_gradient(values, [1, 2])
+    np.testing.assert_array_equal(v, v2)
+    np.testing.assert_allclose(g, weights @ jac, rtol=0, atol=1e-10)
+    # With the data rotations before every trainable one, collapse applies and agrees.
+    qc2 = QuantumCircuit(3)
+    qc2.ry(x, 0)
+    qc2.rx(x, 2)
+    qc2.ry(w[0], 1)
+    qc2.cx(0, 1)
+    qc2.rzz(w[1], 1, 2)
+    compiled2 = StatevectorEngine().compile(qc2, obs, [x, *w])
+    assert _collapse_used(compiled2, values, [1, 2])
+    _, g2 = compiled2.value_and_weighted_gradient(values, [1, 2], lambda out: weights)
+    _, jac2 = compiled2.value_and_gradient(values, [1, 2])
+    np.testing.assert_allclose(g2, weights @ jac2, rtol=0, atol=1e-10)
+
+
+def test_batch_collapse_usage_matches_value_and_gradient(monkeypatch):
+    rng = np.random.default_rng(713)
+    compiled, n_features, n_weights = _qcnn_compiled(4)
+    other, _, _ = _qcnn_compiled(4)
+    wrt = list(range(n_features, n_features + n_weights))
+    values = _qcnn_values(rng, 100, n_features, n_weights)
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 0.0)
+    assert _collapse_used(compiled, values, wrt)
+    compiled.value_and_weighted_gradient(values, wrt, lambda out: np.ones_like(out))
+    other.value_and_gradient(values, wrt)
+    assert compiled.usage == other.usage
+    assert compiled.usage.gradient_evaluations == 100
+    v, g = compiled.value_and_weighted_gradient(values[:0], wrt, lambda out: out)
+    assert v.shape == (0,)
+    assert g.shape == (n_weights,)
+    assert compiled.usage == other.usage
+
+
+def test_row_weights_shape_is_checked():
+    rng = np.random.default_rng(714)
+    compiled, n_features, n_weights = _qcnn_compiled(3)
+    values = _qcnn_values(rng, 10, n_features, n_weights)
+    with pytest.raises(ValueError, match="row_weights"):
+        compiled.value_and_weighted_gradient(values, [n_features], lambda out: np.ones(3))
 
 
 # --------------------------------------------------------------------------- errors

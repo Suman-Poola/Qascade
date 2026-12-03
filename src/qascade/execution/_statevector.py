@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from qiskit.quantum_info import Operator
 
 from qascade.exceptions import NotSupportedError
@@ -29,6 +29,17 @@ _AUTO_AMPLITUDES = 2**22
 _CACHE_AMPLITUDES = 2**14
 #: Fewest samples per automatic chunk, so that the per-gate Python overhead stays amortised.
 _MIN_CHUNK = 16
+
+#: Batch collapse (see ``_value_and_weighted_gradient``) is used when the batch has at least
+#: ``_COLLAPSE_ROWS_PER_AMPLITUDE * 2**n_qubits`` rows. Collapse costs O(rows * 4**n) to build
+#: the density matrix, an eigendecomposition and an adjoint pass on up to 2**n vectors, against
+#: an adjoint pass on every row. Measured for the default QCNN at 4, 6 and 8 qubits: slower at
+#: 1x, roughly break-even at 2x and consistently faster from 4x.
+_COLLAPSE_ROWS_PER_AMPLITUDE = 4.0
+#: Eigenvalues of the collapsed density matrix with ``|lambda| <= tol * max|lambda|`` are dropped.
+#: Rounding in ``eigh`` is about 1e-16 relative to the largest eigenvalue, so 1e-14 removes only
+#: noise and changes the gradient by at most the same relative amount.
+_COLLAPSE_EIGENVALUE_TOL = 1e-14
 
 _Complex = NDArray[np.complex128]
 _Float = NDArray[np.float64]
@@ -390,9 +401,18 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         return f"Unsupported {info.reason}. {advice}"
 
     # ------------------------------------------------------------------ simulation
-    def _forward(self, values: _Float, constant: NDArray[np.bool_]) -> _Complex:
-        state: _Complex = np.repeat(self._initial, values.shape[0], axis=0)
-        for step in self._steps:
+    def _forward(
+        self,
+        values: _Float,
+        constant: NDArray[np.bool_],
+        state: _Complex | None = None,
+        start: int = 0,
+        stop: int | None = None,
+    ) -> _Complex:
+        """Run steps ``start:stop``; from the initial state, or from ``state`` (modified)."""
+        if state is None:
+            state = np.repeat(self._initial, values.shape[0], axis=0)
+        for step in self._steps[start:stop]:
             if isinstance(step, _RotationStep):
                 state = step.apply(state, step.angles(values, constant))
             else:
@@ -421,17 +441,96 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         n = values.shape[0]
         out_value = np.empty(n, dtype=np.float64)
         out_grad = np.zeros((n, len(wrt)), dtype=np.float64)
+        position, needed = self._needed(wrt)
+        for batch in self._batches(n):
+            value, gradient = self._adjoint(values[batch], needed, position, len(wrt))
+            out_value[batch] = value
+            out_grad[batch] = gradient
+        return out_value, out_grad
+
+    def _needed(self, wrt: tuple[int, ...]) -> tuple[dict[int, int], list[int]]:
+        """Gradient column of each ``wrt`` parameter, and the steps that depend on one."""
         position = {column: k for k, column in enumerate(wrt)}
         needed = [
             i
             for i, step in enumerate(self._steps)
             if isinstance(step, _RotationStep) and step.column in position
         ]
-        for batch in self._batches(n):
-            value, gradient = self._adjoint(values[batch], needed, position, len(wrt))
-            out_value[batch] = value
-            out_grad[batch] = gradient
-        return out_value, out_grad
+        return position, needed
+
+    def _can_collapse(
+        self,
+        values: _Float,
+        position: dict[int, int],
+        needed: list[int],
+        constant: NDArray[np.bool_],
+    ) -> bool:
+        """Whether rows can be collapsed: only steps before the first trainable one see data."""
+        if not needed:
+            return False
+        n = values.shape[0]
+        if n < _COLLAPSE_ROWS_PER_AMPLITUDE * self._dim or n * self._dim > _AUTO_AMPLITUDES:
+            return False
+        if not all(constant[column] for column in position):
+            return False
+        return all(
+            constant[step.column]
+            for step in self._steps[needed[0] :]
+            if isinstance(step, _RotationStep)
+        )
+
+    def _value_and_weighted_gradient(
+        self,
+        values: _Float,
+        wrt: tuple[int, ...],
+        row_weights: Callable[[_Float], ArrayLike],
+    ) -> tuple[_Float, _Float]:
+        """Weighted gradient by batch collapse when possible, else from the per-row Jacobian.
+
+        With ``|phi_i>`` the state just before the first trainable rotation and ``U`` the rest of
+        the circuit (the same for every row), ``sum_i c_i <phi_i|U^dag O U|phi_i> =
+        Tr(O U rho U^dag)`` for ``rho = sum_i c_i |phi_i><phi_i|``. Writing
+        ``rho = sum_k lambda_k |v_k><v_k|`` (at most ``2**n`` terms), the weighted gradient is
+        ``sum_k lambda_k`` times the gradient for the single state ``v_k``.
+        """
+        position, needed = self._needed(wrt)
+        constant = _constant_columns(values)
+        if not self._can_collapse(values, position, needed, constant):
+            return super()._value_and_weighted_gradient(values, wrt, row_weights)
+
+        n = values.shape[0]
+        first = needed[0]
+        split = np.empty((n, self._dim), dtype=np.complex128)
+        out = np.empty(n, dtype=np.float64)
+        for b in self._batches(n):
+            chunk = values[b]
+            chunk_constant = _constant_columns(chunk)
+            before = self._forward(chunk, chunk_constant, stop=first)
+            split[b] = before
+            out[b] = self._observe(self._forward(chunk, chunk_constant, before, first))[0]
+        weights = self._check_row_weights(row_weights, out)
+
+        # rho[a, b] = sum_i c_i phi_i[a] conj(phi_i[b]), accumulated in chunks.
+        rho = np.zeros((self._dim, self._dim), dtype=np.complex128)
+        for b in self._batches(n):
+            rho += (split[b].T * weights[b]) @ split[b].conj()
+        eigenvalues, eigenvectors = np.linalg.eigh(rho)
+        scale = np.abs(eigenvalues).max()
+        keep = np.abs(eigenvalues) > _COLLAPSE_EIGENVALUE_TOL * scale
+        gradient = np.zeros(len(wrt), dtype=np.float64)
+        if scale == 0.0 or not keep.any():
+            return out, gradient
+        lam = eigenvalues[keep]
+        vectors = np.ascontiguousarray(eigenvectors[:, keep].T)
+        # Every column used from the first trainable step on is constant: one row stands for all.
+        one = values[:1]
+        for b in self._batches(len(lam)):
+            k = b.stop - b.start
+            _, grad = self._adjoint(
+                np.repeat(one, k, axis=0), needed, position, len(wrt), vectors[b].copy(), first
+            )
+            gradient += lam[b] @ grad
+        return out, gradient
 
     def _adjoint(
         self,
@@ -439,10 +538,12 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         needed: list[int],
         position: dict[int, int],
         num_columns: int,
+        state: _Complex | None = None,
+        start: int = 0,
     ) -> tuple[_Float, _Float]:
         n = values.shape[0]
         constant = _constant_columns(values)
-        state = self._forward(values, constant)
+        state = self._forward(values, constant, state, start)
         value, applied = self._observe(state)
         gradient = np.zeros((n, num_columns), dtype=np.float64)
         if not needed:
