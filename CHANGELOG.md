@@ -16,6 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README badges for the PyPI version, Python versions, CI status and licence.
 - `benchmarks/run.py`, which times the statevector engine and boosted fitting, with a
   documentation page and a manually triggered CI workflow.
+- `QNNBoostRegressor.attach()` and `QNNBoostClassifier.attach()` reconnect every fitted
+  circuit learner to a backend in one call, for example after loading a model.
+- A `UserWarning` when `learning_rate_init` is set but the optimiser is not Adam, instead of
+  ignoring it silently.
+
+### Changed
+
+- Boosters take only boosting parameters. Configure the QCNN learner, its optimiser and its
+  backend on the learner: `weak_learner=QNNRegressor(n_qubits=6, estimator=...)`. Grid
+  search reaches these settings as `weak_learner__*`. Default models give identical results.
+- `QNNRegressor` and `CircuitRegressor` take `learning_rate_init` (default `None`, Adam's
+  0.1) instead of `learning_rate`, as in scikit-learn's `MLPRegressor`.
+
+### Deprecated
+
+- The boosters' `n_qubits`, `depth`, `conv_reps`, `share_weights`, `feature_map`, `ansatz`,
+  `optimizer`, `max_iter`, `estimator`, `pass_manager` and `precision`, and the learners'
+  `learning_rate`. They still work, with a `FutureWarning`, and will be removed in 1.0.
+  Combining a deprecated booster parameter with `weak_learner` now raises `ValueError`;
+  before, it was silently ignored.
 
 ### Fixed
 
