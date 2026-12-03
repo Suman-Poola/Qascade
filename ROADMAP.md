@@ -9,6 +9,20 @@ measurements and evidence are in the
 These are plans, not promises: order and scope may change. To discuss an item or to help with
 one, open an [issue](https://github.com/Suman-Poola/Qascade/issues).
 
+## Progress
+
+Last updated in December 2026. Items marked **Done** are on the `main` branch and will ship in the
+next release; the [changelog](https://github.com/Suman-Poola/Qascade/blob/main/CHANGELOG.md)
+lists them.
+
+| Milestone | Status |
+|-----------|--------|
+| 0.1.0: finish the first release | Code done. Documentation hosting, the DOI and the repository details are still to do. |
+| 0.2: API clean-up and a faster NumPy engine | Done. |
+| 0.3: hardware runs and more models | In progress. |
+| 0.4, 0.5 and 1.0 | Not started. |
+| Project infrastructure | In progress. |
+
 ## What 1.0 means
 
 - **A stable API.** From 1.0, a breaking change comes only in a major release, after at least one
@@ -29,77 +43,80 @@ Qulacs:
   quantum learners. Qascade also follows the scikit-learn API and passes scikit-learn's estimator
   checks, and it counts circuit cost in hardware-equivalent executions. Test coverage is 99%.
 - **Behind.** Simulation speed: PennyLane Lightning, Qulacs and qsim are compiled C++, while
-  Qascade's simulator is NumPy. Model variety: one ansatz and one data encoding. Frameworks:
-  Qiskit only. Documentation: no hosted site or tutorials yet.
+  Qascade's simulator is NumPy (faster since 0.2, but still interpreted). Model variety: one
+  ansatz and one data encoding. Frameworks: Qiskit only. Documentation: no hosted site or
+  tutorials yet.
 
 The milestones below close these gaps, starting with what blocks users most.
 
 ## 0.1.0: finish the first release
 
-- Fix double counting of `usage_` when several threads call `predict` on the same fitted
-  learner.
-- Give a clear error that names `validation_fraction` when early stopping cannot split the data
-  (a class with one member, or very few rows).
+- **Done.** Fix double counting of `usage_` when several threads call `predict` on the same
+  fitted learner.
+- **Done.** Give a clear error that names `validation_fraction` when early stopping cannot split
+  the data (a class with one member, or very few rows).
 - Host the documentation on Read the Docs, and point the README and package metadata at it.
 - Mint a Zenodo DOI. Add it to `CITATION.cff` and to the README, together with badges for PyPI,
-  Python versions, CI, documentation, licence and DOI.
+  Python versions, CI, documentation, licence and DOI. The PyPI, Python, CI and licence badges
+  are done.
 - Fill in the GitHub repository description, website and topics.
-- Run `examples/demo.py` and the user guide's code blocks in CI, so documented examples cannot
-  silently break.
+- **Done.** Run `examples/demo.py` and the code blocks of the README and user guide in CI, so
+  documented examples cannot silently break.
 
 ## 0.2: API clean-up and a faster NumPy engine
 
 Breaking changes are cheapest before 1.0 freezes the API. Renamed parameters keep their old names
 with a deprecation warning until 1.0.
 
-- **One meaning per parameter name.**
-  - The booster's `max_iter` sets the weak learner's optimiser iterations, not the number of
-    stages.
-  - The booster's `learning_rate` is the shrinkage, while on `QNNRegressor` it is Adam's step
-    size.
-  - Rename them, for example to `learner_max_iter`.
-- **One way to configure the default learner.** The booster copies some `QNNRegressor`
-  parameters, but not `observable`, `input_scaling`, `batch_size`, `initial_weights` or Adam's
-  step size. Either forward all of them or replace the copies with a single mechanism.
-- **No silently ignored settings.** A learner's `learning_rate` has no effect with optimisers
-  other than Adam. Warn or raise instead.
-- **`attach()` on the boosters,** so a loaded booster can be reconnected to an Estimator
-  primitive in one call. Today each learner must be attached separately.
-- **Optional input clipping.** With `"minmax"` scaling, values outside the training range fold
-  back onto it, because rotation angles are periodic.
-- **Separate training and prediction budgets.** Today, `predict` calls between `warm_start` fits
-  count against `max_circuit_executions`.
-- **Define the public API** that the 1.0 stability promise covers, and replace `Any` in public
-  type hints with protocols for estimators, weak learners and optimisers.
+- **Done. One meaning per parameter name.** The booster's `max_iter` set the weak learner's
+  optimiser iterations, not the number of stages, and its `learning_rate` is the shrinkage, while
+  on `QNNRegressor` it was Adam's step size. Boosters now take only boosting parameters, and the
+  learner's step size is `learning_rate_init` (decision 39).
+- **Done. One way to configure the default learner.** The booster copied some `QNNRegressor`
+  parameters but not others. Learner settings now go through
+  `weak_learner=QNNRegressor(...)`; the old booster parameters warn until 1.0.
+- **Done. No silently ignored settings.** `learning_rate_init` with an optimiser other than Adam
+  now gives a warning.
+- **Done. `attach()` on the boosters,** so a loaded booster can be reconnected to an Estimator
+  primitive in one call.
+- **Done. Optional input clipping** (`clip_inputs`). With `"minmax"` scaling, values outside the
+  training range folded back onto it, because rotation angles are periodic.
+- **Done. Separate training and prediction budgets.** `max_circuit_executions` counts only what
+  `fit` spends, so `predict` calls between `warm_start` fits no longer use it up.
+- **Done. Define the public API** that the 1.0 stability promise covers (see the API reference),
+  and replace `Any` in public type hints with protocols and named types.
 
 Speed, without compiled code yet:
 
-- **A benchmark suite** in `benchmarks/` measuring fit time and gradient time against qubits and
-  samples, published in the documentation. Every later speed-up is measured against it.
-- **Cache-friendly batch sizes.** At 8 qubits, simulating 64 samples at a time instead of all
-  300 halved the gradient time.
-- **Fuse fixed gates above 6 qubits.** Fuse runs of fixed gates as permutations with phases,
-  without building dense matrices. This gives 1.5–2.2x at 8–10 qubits.
-- **Batch collapse.** When data enters only before the trainable gates, as in the default QCNN,
-  the gradient pass can run on at most 2^n vectors instead of one per sample.
-  - Measured 3–14x for 300–1000 samples at 4–6 qubits.
-  - It is slower on small batches, so it is used only when the batch is much larger than 2^n.
+- **Done. A benchmark suite** in `benchmarks/` measuring fit time and gradient time against
+  qubits and samples, published in the documentation. Every later speed-up is measured against
+  it.
+- **Done. Cache-friendly batch sizes, gate fusion above 6 qubits, and one angle for a weight
+  shared by every row.** Together: gradients about 3.5x faster at 8 and 10 qubits, and fits
+  1.1–1.9x faster at 4 and 6 qubits (decision 45).
+- **Done. Batch collapse.** When data enters only before the trainable gates, as in the default
+  QCNN, the gradient pass runs on at most 2^n vectors instead of one per sample. It is used once
+  there are at least four rows per amplitude. On top of the speed-ups above, fits are 1.3–2.3x
+  faster at 4 and 6 qubits with 300–1000 rows (decision 49). The audit's 3–14x was measured
+  against the slower engine.
 - ~~**Limit BLAS threads during `fit`**~~ with `threadpoolctl`. Dropped: implemented and measured
   in December 2026, it gave no gain, even with threaded multiclass fits (decision 44).
-- **Smaller items:** scalar angles for trainable rotations, and fewer temporary arrays.
+- **Done. Smaller items:** fewer temporary arrays.
 
 ## 0.3: hardware runs and more models
 
 Hardware:
 
-- **Callbacks and logging.** A `callback` argument called after every stage, for progress,
-  custom stopping rules and checkpoints. `verbose` output moves to the `logging` module.
-- **Checkpoint and resume.** Save a checkpoint after each stage, and resume an interrupted fit.
+- **In progress. Callbacks and logging.** A `monitor` argument of `fit`, as in scikit-learn's
+  gradient boosting, called after every stage, for progress, custom stopping rules and
+  checkpoints. Progress messages also go to the `logging` module.
+- **In progress. Checkpoint and resume.** Save a checkpoint after each stage, and resume an
+  interrupted fit.
 - **Batching and sessions.** Expose `max_batch_size` (PUB chunking) on learners and boosters,
   and document IBM Runtime sessions and batch mode.
 - **A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
   before a stage starts.
-- **End-to-end tests** of learners and boosters on Aer noise models and fake IBM backends. Today
+- **In progress. End-to-end tests** of learners and boosters on Aer noise models and fake IBM backends. Today
   these backends are tested at engine level only.
 - **Profile the Estimator-primitive path.** Its parameter-shift gradients cost two circuits per
   rotation per sample.
@@ -111,6 +128,7 @@ Models:
 
 - **More circuits.** Data re-uploading (encoding repeated between trainable layers), ZZ and IQP
   feature maps, and a hardware-efficient ansatz.
+  - In progress: the hardware-efficient ansatz, re-uploading and the registry.
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.
@@ -119,7 +137,7 @@ Models:
 - **Losses:** quantile and Poisson.
 - **Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Optimisers:** learning-rate schedules, gradient clipping, and Rotosolve-style sequential
-  minimisation, which needs no learning rate.
+  minimisation, which needs no learning rate. In progress: schedules and clipping for Adam.
 
 ## 0.4: a Rust engine
 
@@ -138,8 +156,10 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
   - A thread setting composes with `n_jobs`.
 - **Expected gain, to be confirmed with the benchmark suite.**
   - Estimated 3–5x at 4 qubits and 10–30x at 6–8 qubits on one thread, before multithreading.
-  - A 20-stage fit with 8-qubit learners takes about 20 minutes on one core today, so it should
-    take a few minutes.
+    These estimates were made against the 0.1.0rc1 engine and will be re-measured against the
+    faster 0.2 engine before the work starts.
+  - A 20-stage fit with 8-qubit learners took about 20 minutes on one core with 0.1.0rc1, so it
+    should take a few minutes.
 - **Tooling.** PyO3 and rust-numpy bindings, built with maturin. CI builds wheels for Linux
   (x86_64, aarch64), macOS (arm64) and Windows (x86_64). One stable-ABI (abi3) wheel per
   platform covers Python 3.11–3.14.
@@ -185,13 +205,11 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
 Not tied to a release:
 
 - **CI:**
-  - a nightly run;
-  - a job with the lowest supported dependency versions;
-  - link checking;
-  - coverage upload with a badge;
-  - actions pinned to commit SHAs.
-- **Tests:** cover the remaining error paths in `boosting.py`, and either use the declared
-  `slow` marker or remove it.
+  - in progress: a nightly run, a job with the lowest supported dependency versions, link
+    checking, and actions pinned to commit SHAs;
+  - coverage upload with a badge (needs a Codecov account).
+- **Done. Tests:** cover the remaining error paths in `boosting.py` (now 99% covered), and use
+  the declared `slow` marker (the documentation examples use it).
 - **Community:** GitHub Discussions and `good first issue` labels, plus a short governance
   document once there is more than one maintainer.
 
