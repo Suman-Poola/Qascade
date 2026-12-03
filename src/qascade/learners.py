@@ -64,7 +64,14 @@ from sklearn.utils.validation import (
 )
 
 from qascade._typing import PassManagerLike
-from qascade.circuits import angle_feature_map, get_ansatz, get_feature_map, qcnn_ansatz
+from qascade.circuits import (
+    _compose_with_reuploading,
+    angle_feature_map,
+    get_ansatz,
+    get_feature_map,
+    hardware_efficient_ansatz,
+    qcnn_ansatz,
+)
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import CompiledCircuit, ExpectationEngine, ResourceUsage, resolve_engine
 from qascade.execution._base import _USAGE_LOCK
@@ -803,20 +810,29 @@ class QNNRegressor(_BaseCircuitRegressor):
     n_qubits : int, default=4
         Number of qubits.
     depth : int or None, default=None
-        QCNN levels; ``None`` pools down to one qubit (see
-        :func:`~qascade.circuits.qcnn_ansatz`). Used by the ``"qcnn"`` ansatz only.
+        QCNN levels (``None`` pools down to one qubit, see
+        :func:`~qascade.circuits.qcnn_ansatz`) or, for ``"hardware_efficient"``, the number of
+        rotation-plus-entangler blocks (``None`` means 2). Ignored by other ansatze.
     conv_reps : int, default=1
-        Convolution layers per level. Used by the ``"qcnn"`` ansatz only.
+        Convolution layers per level. Used by the ``"qcnn"`` ansatz only;
+        ``"hardware_efficient"`` raises ``ValueError`` at ``fit`` for another value.
     share_weights : bool, default=True
         One parameter set per layer (True) or per block (False). Used by the ``"qcnn"``
-        ansatz only.
+        ansatz only; ``"hardware_efficient"`` raises ``ValueError`` at ``fit`` for False.
     feature_map : "angle" or callable, default="angle"
         A name, or a callable ``(n_qubits, n_features) -> QuantumCircuit`` whose parameters
         are the features (their sorted order is the feature order, as for a
         ``ParameterVector``).
-    ansatz : "qcnn" or callable, default="qcnn"
-        A name, or a callable ``(n_qubits) -> QuantumCircuit`` whose parameters are the
-        weights. Its parameter names must differ from the feature map's.
+    ansatz : "qcnn", "hardware_efficient" or callable, default="qcnn"
+        A name (including names added with :func:`~qascade.circuits.register_ansatz`), or a
+        callable ``(n_qubits) -> QuantumCircuit`` whose parameters are the weights. Its
+        parameter names must differ from the feature map's.
+    reuploading : int, default=1
+        Number of times the feature map is applied (data re-uploading). The map is applied
+        before each of the first ``reuploading`` blocks of the ansatz, always with the same
+        feature parameters, so ``1`` (the default) is the plain map-then-ansatz circuit.
+        Needs an ansatz with marked blocks (``"hardware_efficient"``, at most ``depth``
+        re-uploads); the ``"qcnn"`` ansatz raises ``ValueError`` for values above 1.
     observable : qiskit.quantum_info.SparsePauliOp, optional
         Measured observable. Default: mean ``Z`` over the ansatz's
         ``metadata["readout_qubits"]`` if present, otherwise over all qubits.
@@ -904,6 +920,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         "share_weights": ["boolean"],
         "feature_map": [str, callable],
         "ansatz": [str, callable],
+        "reuploading": [Interval(Integral, 1, None, closed="left")],
         "observable": "no_validation",
     }
 
@@ -916,6 +933,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         share_weights: bool = True,
         feature_map: str | Callable[..., Any] = "angle",
         ansatz: str | Callable[..., Any] = "qcnn",
+        reuploading: int = 1,
         observable: SparsePauliOp | None = None,
         input_scaling: str | None = "minmax",
         clip_inputs: bool = False,
@@ -936,6 +954,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         self.share_weights = share_weights
         self.feature_map = feature_map
         self.ansatz = ansatz
+        self.reuploading = reuploading
         self.observable = observable
         self.input_scaling = input_scaling
         self.clip_inputs = clip_inputs
@@ -978,6 +997,17 @@ class QNNRegressor(_BaseCircuitRegressor):
                 conv_reps=self.conv_reps,
                 share_weights=bool(self.share_weights),
             )
+        elif make_ansatz is hardware_efficient_ansatz:
+            if self.conv_reps != 1 or not self.share_weights:
+                raise ValueError(
+                    "conv_reps and share_weights only apply to the 'qcnn' ansatz; leave them at "
+                    "their defaults (1 and True) with ansatz='hardware_efficient'."
+                )
+            ansatz = (
+                hardware_efficient_ansatz(n_qubits)
+                if self.depth is None
+                else hardware_efficient_ansatz(n_qubits, depth=int(self.depth))
+            )
         else:
             ansatz = make_ansatz(n_qubits)
         for name, part in (("feature_map", feature_map), ("ansatz", ansatz)):
@@ -1001,9 +1031,6 @@ class QNNRegressor(_BaseCircuitRegressor):
                 f"feature_map and ansatz share parameter names {sorted(clash)}; use distinct "
                 "names (e.g. prefixes 'x' and 'w')."
             )
-        circuit = QuantumCircuit(n_qubits, name="qcnn_regressor")
-        circuit.compose(feature_map, inplace=True)
-        circuit.compose(ansatz, inplace=True)
-        circuit.metadata = dict(ansatz.metadata or {})
+        circuit = _compose_with_reuploading(feature_map, ansatz, int(self.reuploading))
         observable = _default_observable(ansatz) if self.observable is None else self.observable
         return circuit, features, weights, observable

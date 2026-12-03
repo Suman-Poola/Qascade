@@ -19,9 +19,12 @@ from qascade.circuits import (
     conv_block,
     get_ansatz,
     get_feature_map,
+    hardware_efficient_ansatz,
     pool_block,
     qcnn_ansatz,
     readout_observable,
+    register_ansatz,
+    register_feature_map,
 )
 
 # ------------------------------------------------------------------------------------------
@@ -644,3 +647,194 @@ def test_docstring_examples() -> None:
     result = doctest.testmod(circuits, raise_on_error=False)
     assert result.attempted > 0
     assert result.failed == 0
+
+
+# ------------------------------------------------------------------------------------------
+# hardware-efficient ansatz
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("entanglement", "n", "pairs"),
+    [
+        ("linear", 4, [(0, 1), (1, 2), (2, 3)]),
+        ("ring", 4, [(0, 1), (1, 2), (2, 3), (3, 0)]),
+        ("ring", 2, [(0, 1)]),
+        ("full", 4, [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]),
+        ("linear", 1, []),
+    ],
+)
+def test_hardware_efficient_structure(
+    entanglement: str, n: int, pairs: list[tuple[int, int]]
+) -> None:
+    qc = hardware_efficient_ansatz(n, depth=2, entanglement=entanglement)
+    ops = _ops(qc)
+    expected: list[tuple[str, tuple[int, ...]]] = []
+    for layer in range(3):
+        for q in range(n):
+            expected.extend((axis, (q,)) for axis in ("ry", "rz"))
+        if layer < 2:
+            expected.extend(("cz", pair) for pair in pairs)
+    assert [(name, qubits) for name, qubits, _ in ops] == expected
+    k = 3 * n * 2
+    assert qc.num_parameters == k
+    # Weights are bare parameters in circuit order, which is the sorted parameter order.
+    names = [p.name for name, _, p in ops if name != "cz"]
+    assert names == [f"w[{i}]" for i in range(k)]
+    assert [p.name for p in qc.parameters] == names
+    meta = qc.metadata
+    assert meta["readout_qubits"] == list(range(n))
+    assert meta["depth"] == 2
+    assert meta["entanglement"] == entanglement
+    assert len(meta["segments"]) == 2
+    assert meta["segments"][0] == 0
+    assert ops[meta["segments"][1]][0] == "ry"
+    assert ops[meta["segments"][1] - 1][0] == ("cz" if pairs else "rz")
+
+
+def test_hardware_efficient_options_and_errors() -> None:
+    qc = hardware_efficient_ansatz(3, depth=1, rotations="rx", parameter_prefix="t")
+    assert [name for name, _, _ in _ops(qc)] == ["rx"] * 3 + ["cz"] * 2 + ["rx"] * 3
+    assert qc.parameters[0].name == "t[0]"
+    assert hardware_efficient_ansatz(3).metadata["depth"] == 2
+    with pytest.raises(ValueError, match="at least 1"):
+        hardware_efficient_ansatz(0)
+    with pytest.raises(ValueError, match="at least 1"):
+        hardware_efficient_ansatz(2, depth=0)
+    with pytest.raises(ValueError, match="Unknown entanglement 'star'"):
+        hardware_efficient_ansatz(2, entanglement="star")
+    with pytest.raises(TypeError, match="entanglement must be a string"):
+        hardware_efficient_ansatz(2, entanglement=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unknown rotation axis"):
+        hardware_efficient_ansatz(2, rotations=("ry", "rq"))
+    with pytest.raises(TypeError, match="integer"):
+        hardware_efficient_ansatz(2, depth=1.5)  # type: ignore[arg-type]
+
+
+def _check_values_and_gradients(qc: QuantumCircuit, x: list[Any], w: list[Any]) -> None:
+    from qascade.execution import StatevectorEngine
+
+    obs = readout_observable(qc.num_qubits, qc.metadata["readout_qubits"])
+    compiled = StatevectorEngine().compile(qc, obs, (*x, *w))
+    assert compiled.supports_gradient
+    rng = np.random.default_rng(3)
+    values = rng.uniform(-pi, pi, size=(4, len(x) + len(w)))
+    reference = [_expectation(qc, [*x, *w], row, obs) for row in values]
+    np.testing.assert_allclose(compiled.expectation(values), reference, atol=1e-12)
+    wrt = list(range(len(x), len(x) + len(w)))
+    _, grad = compiled.value_and_gradient(values, wrt)
+    eps = 1e-6
+    for r, row in enumerate(values):
+        numeric = []
+        for c in wrt:
+            up, down = row.copy(), row.copy()
+            up[c] += eps
+            down[c] -= eps
+            numeric.append(
+                (_expectation(qc, [*x, *w], up, obs) - _expectation(qc, [*x, *w], down, obs))
+                / (2 * eps)
+            )
+        np.testing.assert_allclose(grad[r], numeric, atol=1e-6)
+
+
+@pytest.mark.parametrize("entanglement", ["linear", "ring", "full"])
+def test_hardware_efficient_matches_statevector_and_gradient(entanglement: str) -> None:
+    n = 3
+    feature_map = angle_feature_map(n, n)
+    ansatz = hardware_efficient_ansatz(
+        n, depth=2, rotations=("rx", "ry", "rz"), entanglement=entanglement
+    )
+    qc = feature_map.compose(ansatz)
+    qc.metadata = ansatz.metadata
+    _check_values_and_gradients(qc, list(feature_map.parameters), list(ansatz.parameters))
+
+
+def test_reuploaded_circuit_matches_statevector_and_gradient() -> None:
+    feature_map = angle_feature_map(3, 3)
+    ansatz = hardware_efficient_ansatz(3, depth=3)
+    qc = circuits._compose_with_reuploading(feature_map, ansatz, 3)
+    _check_values_and_gradients(qc, list(feature_map.parameters), list(ansatz.parameters))
+
+
+def test_hardware_efficient_zero_weights_leave_ground_state() -> None:
+    qc = hardware_efficient_ansatz(3)
+    bound = qc.assign_parameters(dict.fromkeys(qc.parameters, 0.0))
+    obs = readout_observable(3, qc.metadata["readout_qubits"])
+    assert Statevector(bound).expectation_value(obs).real == pytest.approx(1.0)
+
+
+# ------------------------------------------------------------------------------------------
+# public registry and re-uploading composition
+# ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clean_registry() -> Any:
+    maps, ansatze = dict(circuits._FEATURE_MAPS), dict(circuits._ANSATZE)
+    yield
+    circuits._FEATURE_MAPS.clear()
+    circuits._FEATURE_MAPS.update(maps)
+    circuits._ANSATZE.clear()
+    circuits._ANSATZE.update(ansatze)
+
+
+def _one_layer(n_qubits: int) -> QuantumCircuit:
+    qc = QuantumCircuit(n_qubits)
+    for q, p in enumerate(ParameterVector("v", n_qubits)):
+        qc.ry(p, q)
+    return qc
+
+
+def test_register_ansatz(clean_registry: Any) -> None:
+    register_ansatz("Test_Registered ", _one_layer)
+    assert get_ansatz("test_registered") is _one_layer
+    assert get_ansatz("TEST_REGISTERED") is _one_layer
+    with pytest.raises(ValueError, match="is already registered"):
+        register_ansatz("test_registered", qcnn_ansatz)
+    assert get_ansatz("test_registered") is _one_layer
+    register_ansatz("test_registered", qcnn_ansatz, overwrite=True)
+    assert get_ansatz("test_registered") is qcnn_ansatz
+    for builtin in ("qcnn", "hardware_efficient", "QCNN"):
+        with pytest.raises(ValueError, match="built-in ansatz"):
+            register_ansatz(builtin, _one_layer, overwrite=True)
+    assert get_ansatz("qcnn") is qcnn_ansatz
+    with pytest.raises(TypeError, match="non-empty string"):
+        register_ansatz("  ", _one_layer)
+    with pytest.raises(TypeError, match="non-empty string"):
+        register_ansatz(3, _one_layer)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="callable"):
+        register_ansatz("nope", "qcnn")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="overwrite must be a bool"):
+        register_ansatz("nope", _one_layer, overwrite=1)  # type: ignore[arg-type]
+    assert "nope" not in circuits._ANSATZE
+
+
+def test_register_feature_map(clean_registry: Any) -> None:
+    register_feature_map("mine", angle_feature_map)
+    assert get_feature_map("Mine") is angle_feature_map
+    with pytest.raises(ValueError, match="is already registered"):
+        register_feature_map("mine", angle_feature_map)
+    register_feature_map("mine", _one_layer, overwrite=True)
+    assert get_feature_map("mine") is _one_layer
+    with pytest.raises(ValueError, match="built-in feature map"):
+        register_feature_map("angle", _one_layer, overwrite=True)
+    # The two registries are separate namespaces.
+    assert "mine" not in circuits._ANSATZE
+
+
+def test_compose_with_reuploading_places_the_map() -> None:
+    fm = angle_feature_map(2, 2)
+    ansatz = hardware_efficient_ansatz(2, depth=3)
+    plain = circuits._compose_with_reuploading(fm, ansatz, 1)
+    assert plain == fm.compose(ansatz)
+    twice = circuits._compose_with_reuploading(fm, ansatz, 2)
+    block = ["ry", "rz"] * 2 + ["cz"]
+    expected = ["ry"] * 2 + block + ["ry"] * 2 + block + block + ["ry", "rz"] * 2
+    assert [name for name, _, _ in _ops(twice)] == expected
+    assert [p.name for p in twice.parameters] == [p.name for p in plain.parameters]
+    assert twice.metadata["reuploading"] == 2
+    assert "segments" not in twice.metadata
+    with pytest.raises(ValueError, match="larger than the 3 blocks"):
+        circuits._compose_with_reuploading(fm, ansatz, 4)
+    with pytest.raises(ValueError, match="'qcnn' ansatz does not support"):
+        circuits._compose_with_reuploading(fm, qcnn_ansatz(2), 2)

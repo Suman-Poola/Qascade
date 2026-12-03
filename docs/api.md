@@ -11,7 +11,7 @@ modules are public:
 | `qascade.boosting` | `QNNBoostClassifier`, `QNNBoostRegressor`, `expected_failed_checks` |
 | `qascade.callbacks` | `Checkpoint` |
 | `qascade.learners` | `CircuitRegressor`, `QNNRegressor` |
-| `qascade.circuits` | `angle_feature_map`, `build_qcnn`, `conv_block`, `get_ansatz`, `get_feature_map`, `pool_block`, `qcnn_ansatz`, `readout_observable` |
+| `qascade.circuits` | `angle_feature_map`, `build_qcnn`, `conv_block`, `get_ansatz`, `get_feature_map`, `hardware_efficient_ansatz`, `pool_block`, `qcnn_ansatz`, `readout_observable`, `register_ansatz`, `register_feature_map` |
 | `qascade.losses` | `AbsoluteError`, `BaseLoss`, `CustomLoss`, `HuberLoss`, `LogLoss`, `MultinomialLoss`, `SquaredError`, `get_loss` |
 | `qascade.optimizers` | `SPSA`, `Adam`, `BaseOptimizer`, `OptimizerResult`, `ScipyOptimizer`, `get_optimizer` |
 | `qascade.execution` | `CompiledCircuit`, `ExpectationEngine`, `PrimitiveEngine`, `ResourceUsage`, `StatevectorEngine`, `resolve_engine` |

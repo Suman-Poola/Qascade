@@ -1,4 +1,4 @@
-"""Feature maps, the QCNN ansatz and readout observables.
+"""Feature maps, the QCNN and hardware-efficient ansatze and readout observables.
 
 This module only builds Qiskit circuits; it never executes them. Every parameterised gate the
 ansatz emits is an ``rz`` or ``ry`` rotation whose angle is a bare
@@ -79,9 +79,12 @@ __all__ = [
     "conv_block",
     "get_ansatz",
     "get_feature_map",
+    "hardware_efficient_ansatz",
     "pool_block",
     "qcnn_ansatz",
     "readout_observable",
+    "register_ansatz",
+    "register_feature_map",
 ]
 
 _AXES = ("rx", "ry", "rz")
@@ -459,6 +462,126 @@ def qcnn_ansatz(
 
 
 # --------------------------------------------------------------------------------------------
+# hardware-efficient ansatz
+# --------------------------------------------------------------------------------------------
+
+_ENTANGLEMENTS = ("linear", "ring", "full")
+
+
+def _entangler_pairs(n_qubits: int, entanglement: str) -> list[tuple[int, int]]:
+    """Return the CZ pairs of one entangling layer."""
+    if entanglement == "full":
+        return [(i, j) for i in range(n_qubits) for j in range(i + 1, n_qubits)]
+    pairs = [(i, i + 1) for i in range(n_qubits - 1)]
+    if entanglement == "ring" and n_qubits > 2:
+        pairs.append((n_qubits - 1, 0))
+    return pairs
+
+
+def hardware_efficient_ansatz(
+    n_qubits: int,
+    *,
+    depth: int = 2,
+    rotations: Sequence[str] = ("ry", "rz"),
+    entanglement: str = "linear",
+    parameter_prefix: str = "w",
+) -> QuantumCircuit:
+    """Hardware-efficient ansatz: layers of single-qubit rotations and ``cz`` entanglers.
+
+    One *block* is a rotation layer (for each qubit in ascending order, each axis of
+    ``rotations`` in order) followed by an entangling layer of ``cz`` gates. The circuit is
+    ``depth`` blocks and then a final rotation layer, so it has
+    ``(depth + 1) * n_qubits * len(rotations)`` parameters, all in one
+    :class:`~qiskit.circuit.ParameterVector` named ``parameter_prefix`` and allocated in circuit
+    order (block by block, qubit by qubit, axis by axis). That order equals the sorted order of
+    ``circuit.parameters``. Every parameterised gate is a bare-parameter rotation, so the
+    parameter-shift rule is exact.
+
+    The entangler is ``cz`` rather than ``cx``: it is symmetric in its two qubits (no direction
+    to choose), diagonal (the built-in simulator applies it as a phase) and native or one
+    single-qubit gate away on most hardware. Entangling pairs are ``(i, i + 1)`` for
+    ``"linear"``, the same plus ``(n - 1, 0)`` for ``"ring"`` (only when ``n > 2``, otherwise it
+    would repeat a pair) and every pair ``i < j`` for ``"full"``.
+
+    The default readout (``metadata["readout_qubits"]``) is every qubit: the mean of ``Z``.
+    Unlike the QCNN, which funnels information to a few qubits by pooling, nothing here singles
+    out a qubit, so the mean over all of them is symmetric, depends on every weight of the last
+    rotation layer and stays in ``[-1, 1]``.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 1 (with one qubit there are no entanglers).
+    depth : int, default=2
+        Number of rotation-plus-entangler blocks, at least 1.
+    rotations : sequence of {"rx", "ry", "rz"}, default=("ry", "rz")
+        Rotation axes of each rotation layer. A single string is a one-element sequence.
+    entanglement : {"linear", "ring", "full"}, default="linear"
+        Entangling pattern.
+    parameter_prefix : str, default="w"
+        Name of the weight :class:`~qiskit.circuit.ParameterVector`.
+
+    Returns
+    -------
+    QuantumCircuit
+        The ansatz. ``circuit.metadata`` holds ``"readout_qubits"`` (all qubits), ``"depth"``,
+        ``"rotations"``, ``"entanglement"`` and ``"segments"``: the instruction index at which
+        each block starts (the final rotation layer belongs to the last block). Data
+        re-uploading applies the feature map at the start of segments.
+
+    Raises
+    ------
+    TypeError
+        If an argument has the wrong type.
+    ValueError
+        If ``n_qubits < 1``, ``depth < 1``, or a rotation or ``entanglement`` is unknown.
+
+    Examples
+    --------
+    >>> qc = hardware_efficient_ansatz(3, depth=2)
+    >>> qc.num_parameters, qc.count_ops()["cz"]
+    (18, 4)
+    """
+    n_qubits = _check_int(n_qubits, "n_qubits", 1)
+    depth = _check_int(depth, "depth", 1)
+    axes = _check_axes(rotations)
+    parameter_prefix = _check_prefix(parameter_prefix, "parameter_prefix")
+    if not isinstance(entanglement, str):
+        raise TypeError(f"entanglement must be a string, got {type(entanglement).__name__}.")
+    if entanglement not in _ENTANGLEMENTS:
+        raise ValueError(
+            f"Unknown entanglement {entanglement!r}; allowed values are {_ENTANGLEMENTS}."
+        )
+    weights = ParameterVector(parameter_prefix, (depth + 1) * n_qubits * len(axes))
+    circuit = QuantumCircuit(n_qubits, name="hardware_efficient_ansatz")
+    pairs = _entangler_pairs(n_qubits, entanglement)
+    segments = []
+    offset = 0
+
+    def rotation_layer() -> None:
+        nonlocal offset
+        for qubit in range(n_qubits):
+            for axis in axes:
+                getattr(circuit, axis)(weights[offset], qubit)
+                offset += 1
+
+    for _ in range(depth):
+        segments.append(len(circuit.data))
+        rotation_layer()
+        for a, b in pairs:
+            circuit.cz(a, b)
+    rotation_layer()
+    circuit.metadata = {
+        "readout_qubits": list(range(n_qubits)),
+        "depth": depth,
+        "rotations": axes,
+        "entanglement": entanglement,
+        "segments": segments,
+    }
+    return circuit
+
+
+# --------------------------------------------------------------------------------------------
 # observables and composition
 # --------------------------------------------------------------------------------------------
 
@@ -573,7 +696,12 @@ def build_qcnn(
 # --------------------------------------------------------------------------------------------
 
 _FEATURE_MAPS: dict[str, Callable[..., QuantumCircuit]] = {"angle": angle_feature_map}
-_ANSATZE: dict[str, Callable[..., QuantumCircuit]] = {"qcnn": qcnn_ansatz}
+_ANSATZE: dict[str, Callable[..., QuantumCircuit]] = {
+    "qcnn": qcnn_ansatz,
+    "hardware_efficient": hardware_efficient_ansatz,
+}
+_BUILTIN_FEATURE_MAPS = frozenset(_FEATURE_MAPS)
+_BUILTIN_ANSATZE = frozenset(_ANSATZE)
 
 
 def _resolve(
@@ -600,7 +728,8 @@ def get_feature_map(
     Parameters
     ----------
     name_or_callable : str or callable
-        ``"angle"`` (case-insensitive) for :func:`angle_feature_map`, or a callable
+        ``"angle"`` (case-insensitive), a name added with :func:`register_feature_map`, or a
+        callable
         ``(n_qubits, n_features) -> QuantumCircuit`` which is returned unchanged.
 
     Returns
@@ -636,7 +765,8 @@ def get_ansatz(
     Parameters
     ----------
     name_or_callable : str or callable
-        ``"qcnn"`` (case-insensitive) for :func:`qcnn_ansatz`, or a callable
+        ``"qcnn"`` or ``"hardware_efficient"`` (case-insensitive), a name added with
+        :func:`register_ansatz`, or a callable
         ``(n_qubits) -> QuantumCircuit`` which is returned unchanged.
 
     Returns
@@ -657,3 +787,145 @@ def get_ansatz(
     True
     """
     return _resolve(name_or_callable, _ANSATZE, "ansatz", "(n_qubits) -> QuantumCircuit")
+
+
+def _register(
+    name: object,
+    factory: object,
+    registry: dict[str, Callable[..., QuantumCircuit]],
+    builtins: frozenset[str],
+    kind: str,
+    overwrite: object,
+) -> None:
+    if not isinstance(name, str) or not name.strip():
+        raise TypeError(f"name must be a non-empty string, got {name!r}.")
+    if not callable(factory):
+        raise TypeError(f"factory must be callable, got {type(factory).__name__}.")
+    if not isinstance(overwrite, bool):
+        raise TypeError(f"overwrite must be a bool, got {type(overwrite).__name__}.")
+    key = name.strip().lower()
+    if key in builtins:
+        raise ValueError(f"{key!r} is a built-in {kind} and cannot be replaced; pick another name.")
+    if key in registry and not overwrite:
+        raise ValueError(
+            f"The {kind} name {key!r} is already registered; pass overwrite=True to replace it."
+        )
+    registry[key] = factory
+
+
+def register_feature_map(
+    name: str, factory: Callable[..., QuantumCircuit], *, overwrite: bool = False
+) -> None:
+    """Register a feature-map factory under ``name`` so that ``feature_map=name`` finds it.
+
+    Parameters
+    ----------
+    name : str
+        Registry key; stripped and lower-cased, like the built-in names.
+    factory : callable
+        ``factory(n_qubits, n_features) -> QuantumCircuit`` on ``n_qubits`` qubits whose
+        parameters are exactly the ``n_features`` features (their sorted order is the feature
+        order, as for a :class:`~qiskit.circuit.ParameterVector`). For the built-in simulator
+        every angle must be affine in one parameter, so compute products of features before
+        the circuit rather than inside a gate angle.
+    overwrite : bool, default=False
+        Replace an earlier registration of ``name``. Built-in names can never be replaced.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is built in, or already registered and ``overwrite`` is False.
+    TypeError
+        If ``name`` is not a string or ``factory`` is not callable.
+
+    Notes
+    -----
+    The registry lives in the process. A saved or pickled learner stores the name only, so
+    register the same factory again before loading it.
+
+    Examples
+    --------
+    >>> register_feature_map("my_angle", angle_feature_map, overwrite=True)
+    >>> get_feature_map("my_angle") is angle_feature_map
+    True
+    """
+    _register(name, factory, _FEATURE_MAPS, _BUILTIN_FEATURE_MAPS, "feature map", overwrite)
+
+
+def register_ansatz(
+    name: str, factory: Callable[..., QuantumCircuit], *, overwrite: bool = False
+) -> None:
+    """Register an ansatz factory under ``name`` so that ``ansatz=name`` finds it.
+
+    Parameters
+    ----------
+    name : str
+        Registry key; stripped and lower-cased, like the built-in names.
+    factory : callable
+        ``factory(n_qubits) -> QuantumCircuit`` on ``n_qubits`` qubits whose parameters are the
+        weights and whose names differ from the feature map's. Optional ``metadata`` keys:
+        ``"readout_qubits"`` (the default observable is the mean ``Z`` on them; all qubits
+        otherwise) and ``"segments"`` (ascending instruction indices where re-uploading may
+        apply the feature map; see :func:`hardware_efficient_ansatz`).
+    overwrite : bool, default=False
+        Replace an earlier registration of ``name``. Built-in names can never be replaced.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is built in, or already registered and ``overwrite`` is False.
+    TypeError
+        If ``name`` is not a string or ``factory`` is not callable.
+
+    Notes
+    -----
+    The registry lives in the process. A saved or pickled learner stores the name only, so
+    register the same factory again before loading it.
+
+    Examples
+    --------
+    >>> register_ansatz("my_ansatz", hardware_efficient_ansatz, overwrite=True)
+    >>> get_ansatz("my_ansatz") is hardware_efficient_ansatz
+    True
+    """
+    _register(name, factory, _ANSATZE, _BUILTIN_ANSATZE, "ansatz", overwrite)
+
+
+def _compose_with_reuploading(
+    feature_map: QuantumCircuit, ansatz: QuantumCircuit, reuploading: int
+) -> QuantumCircuit:
+    """Return the feature map and the ansatz, the map re-applied before the first segments.
+
+    ``reuploading=1`` is the plain composition (map, then ansatz). Otherwise the ansatz needs
+    ``metadata["segments"]``; the map is applied before each of the first ``reuploading``
+    segments, always with the same feature parameters.
+    """
+    circuit = QuantumCircuit(ansatz.num_qubits, name="qcnn_regressor")
+    if reuploading == 1:
+        circuit.compose(feature_map, inplace=True)
+        circuit.compose(ansatz, inplace=True)
+        circuit.metadata = dict(ansatz.metadata or {})
+        return circuit
+    metadata = dict(ansatz.metadata or {})
+    segments = metadata.pop("segments", None)
+    if not segments:
+        raise ValueError(
+            f"reuploading={reuploading} needs an ansatz that marks where the feature map may be "
+            "re-applied (metadata['segments']); the 'hardware_efficient' ansatz does. The "
+            "'qcnn' ansatz does not support re-uploading because its qubits are pooled away."
+        )
+    if reuploading > len(segments):
+        raise ValueError(
+            f"reuploading={reuploading} is larger than the {len(segments)} blocks (depth) of "
+            "the ansatz; increase depth or lower reuploading."
+        )
+    bounds = [*segments, len(ansatz.data)]
+    for index in range(len(segments)):
+        if index < reuploading:
+            circuit.compose(feature_map, inplace=True)
+        for inst in ansatz.data[bounds[index] : bounds[index + 1]]:
+            qubits = [circuit.qubits[ansatz.find_bit(q).index] for q in inst.qubits]
+            circuit.append(inst.operation, qubits)
+    metadata["reuploading"] = reuploading
+    circuit.metadata = metadata
+    return circuit

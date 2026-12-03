@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import doctest
 import pickle
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -729,7 +730,18 @@ EXPECTED_FAILED_CHECKS = {
 
 
 @parametrize_with_checks(
-    [QNNRegressor(n_qubits=2, max_iter=5, feature_map=reuploading_map, random_state=0)],
+    [
+        QNNRegressor(n_qubits=2, max_iter=5, feature_map=reuploading_map, random_state=0),
+        QNNRegressor(
+            n_qubits=2,
+            max_iter=5,
+            ansatz="hardware_efficient",
+            depth=2,
+            reuploading=2,
+            feature_map=reuploading_map,
+            random_state=0,
+        ),
+    ],
     expected_failed_checks=lambda est: EXPECTED_FAILED_CHECKS,
 )
 def test_sklearn_compatible_estimator(estimator: Any, check: Any) -> None:
@@ -849,3 +861,144 @@ def test_fit_with_batch_collapse_matches_per_row_fit(batch_size, monkeypatch):
     np.testing.assert_allclose(collapsed.weights_, per_row.weights_, rtol=0, atol=1e-8)
     np.testing.assert_allclose(collapsed.predict(X), per_row.predict(X), rtol=0, atol=1e-8)
     assert collapsed.usage_ == per_row.usage_
+
+
+# --------------------------------------------------------------------------------------------
+# hardware-efficient ansatz, data re-uploading and the registry
+# --------------------------------------------------------------------------------------------
+
+
+def test_default_circuit_is_unchanged_by_reuploading_parameter() -> None:
+    X, y = data_2d(30)
+    base = QNNRegressor(n_qubits=3, max_iter=8, random_state=0).fit(X, y)
+    explicit = QNNRegressor(n_qubits=3, reuploading=1, max_iter=8, random_state=0).fit(X, y)
+    np.testing.assert_array_equal(base.weights_, explicit.weights_)
+    np.testing.assert_array_equal(base.predict(X), explicit.predict(X))
+    qc = explicit._build(2)[0]
+    assert qc.metadata == base._build(2)[0].metadata
+    old = angle_feature_map(3, 2).compose(qcnn_ansatz(3))
+    assert [i.operation.name for i in qc.data] == [i.operation.name for i in old.data]
+    assert [qc.find_bit(q).index for i in qc.data for q in i.qubits] == [
+        old.find_bit(q).index for i in old.data for q in i.qubits
+    ]
+
+
+def test_qnn_regressor_hardware_efficient_fits() -> None:
+    X, y = data_2d(40)
+    model = QNNRegressor(
+        n_qubits=3, ansatz="hardware_efficient", depth=1, max_iter=40, random_state=0
+    ).fit(X, y)
+    assert model.weights_.shape == (2 * 3 * 2,)
+    assert model._build(2)[0].count_ops()["cz"] == 2
+    assert np.mean((model.predict(X) - y) ** 2) < mse_of_mean(y)
+    default_depth = QNNRegressor(
+        n_qubits=2, ansatz="hardware_efficient", max_iter=2, random_state=0
+    ).fit(X, y)
+    assert default_depth.weights_.shape == (3 * 2 * 2,)
+
+
+@pytest.mark.parametrize("params", [{"conv_reps": 2}, {"share_weights": False}])
+def test_hardware_efficient_rejects_qcnn_only_parameters(params: dict[str, Any]) -> None:
+    X, y = data_2d(10)
+    model = QNNRegressor(n_qubits=2, ansatz="hardware_efficient", max_iter=1, **params)
+    with pytest.raises(ValueError, match="only apply to the 'qcnn' ansatz"):
+        model.fit(X, y)
+
+
+def test_reuploading_fits_and_keeps_feature_parameters() -> None:
+    X, y = data_2d(40)
+    model = QNNRegressor(
+        n_qubits=2,
+        ansatz="hardware_efficient",
+        depth=3,
+        reuploading=3,
+        max_iter=40,
+        random_state=0,
+    ).fit(X, y)
+    # Same weights as without re-uploading; the two feature parameters appear three times.
+    assert model.weights_.shape == (4 * 2 * 2,)
+    assert len(model._build(2)[0].parameters) == 2 + 16
+    assert model._build(2)[0].count_ops()["ry"] == 3 * 2 + 4 * 2
+    assert np.mean((model.predict(X) - y) ** 2) < mse_of_mean(y)
+
+
+def test_reuploading_errors() -> None:
+    X, y = data_2d(10)
+    with pytest.raises(ValueError, match="'qcnn' ansatz does not support re-uploading"):
+        QNNRegressor(n_qubits=2, reuploading=2, max_iter=1).fit(X, y)
+    with pytest.raises(ValueError, match="larger than the 2 blocks"):
+        QNNRegressor(n_qubits=2, ansatz="hardware_efficient", reuploading=3, max_iter=1).fit(X, y)
+    with pytest.raises(InvalidParameterError):
+        QNNRegressor(reuploading=0).fit(X, y)
+
+
+def test_reuploaded_training_gradient_matches_finite_differences() -> None:
+    # Data enters after trainable gates, so the engine must not use batch collapse.
+    model = QNNRegressor(n_qubits=3, ansatz="hardware_efficient", depth=2, reuploading=2)
+    qc, x, w, obs = model._build(3)
+    compiled = StatevectorEngine().compile(qc, obs, (*x, *w))
+    rng = np.random.default_rng(0)
+    rows = 40  # at least 4 * 2**3, so collapse would be attempted
+    angles = rng.uniform(0.0, np.pi, size=(rows, 3))
+    target = rng.uniform(-1.0, 1.0, size=rows)
+    objective = _WeightedMSE(compiled, angles, target, np.ones(rows), None, rng)
+    weights = rng.uniform(-np.pi, np.pi, size=len(w))
+    _value, gradient = objective.value_and_gradient(weights)
+    eps = 1e-6
+    numeric = np.array(
+        [
+            (objective.value(weights + eps * e) - objective.value(weights - eps * e)) / (2 * eps)
+            for e in np.eye(len(w))
+        ]
+    )
+    np.testing.assert_allclose(gradient, numeric, rtol=1e-5, atol=1e-7)
+    # And the same objective evaluated per row (no collapse possible) agrees.
+    full = np.column_stack([angles, np.tile(weights, (rows, 1))])
+    per_row = compiled.value_and_gradient(full, list(range(3, 3 + len(w))))[1]
+    out = compiled.expectation(full)
+    expected = 2.0 * ((out - target) @ per_row) / rows
+    np.testing.assert_allclose(gradient, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_registered_names_work_in_learner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from qascade import circuits
+
+    monkeypatch.setattr(circuits, "_ANSATZE", dict(circuits._ANSATZE))
+    monkeypatch.setattr(circuits, "_FEATURE_MAPS", dict(circuits._FEATURE_MAPS))
+    circuits.register_ansatz("my_he", lambda n: circuits.hardware_efficient_ansatz(n, depth=1))
+    circuits.register_feature_map("my_map", angle_feature_map)
+    X, y = data_2d(20)
+    model = QNNRegressor(
+        n_qubits=2, ansatz="my_he", feature_map="my_map", max_iter=3, random_state=0
+    ).fit(X, y)
+    assert model.weights_.shape == (2 * 2 * 2,)
+    assert model.feature_capacity == 2
+    # A registered ansatz with segments supports re-uploading too.
+    circuits.register_ansatz("my_he2", lambda n: circuits.hardware_efficient_ansatz(n, depth=2))
+    again = QNNRegressor(n_qubits=2, ansatz="my_he2", reuploading=2, max_iter=1).fit(X, y)
+    assert again._build(2)[0].metadata["reuploading"] == 2
+
+
+def test_clone_and_grid_search_over_ansatz_and_reuploading() -> None:
+    from sklearn.model_selection import GridSearchCV
+
+    model = QNNRegressor(n_qubits=2, ansatz="hardware_efficient", reuploading=2, depth=2)
+    copy = clone(model)
+    assert copy.get_params() == model.get_params()
+    assert copy.reuploading == 2
+    X, y = data_2d(24)
+    search = GridSearchCV(
+        QNNRegressor(n_qubits=2, max_iter=3, random_state=0),
+        {"ansatz": ["qcnn", "hardware_efficient"], "reuploading": [1, 2]},
+        cv=2,
+        error_score=np.nan,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        search.fit(X, y)
+    # Only qcnn with reuploading=2 fails.
+    for p, s in zip(
+        search.cv_results_["params"], search.cv_results_["mean_test_score"], strict=True
+    ):
+        assert bool(np.isnan(s)) == (p["ansatz"] == "qcnn" and p["reuploading"] == 2)
+    assert search.best_params_["ansatz"] in {"qcnn", "hardware_efficient"}

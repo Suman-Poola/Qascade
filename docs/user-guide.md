@@ -81,7 +81,8 @@ a warning, for the other optimisers). These are settings of the learner, so they
 Without a `weak_learner`, each stage trains a `QNNRegressor()` with its default settings.
 To change them, pass a configured learner: `weak_learner=QNNRegressor(n_qubits=6, depth=2,
 max_iter=50)`. Its other settings are `conv_reps`, `share_weights`, `feature_map`, `ansatz`,
-`optimizer`, `learning_rate_init`, `estimator`, `pass_manager` and `precision`. Features are
+`reuploading`, `optimizer`, `learning_rate_init`, `estimator`, `pass_manager` and `precision`.
+Features are
 scaled to [0, pi] using the training rows and encoded as rotation angles; values outside the
 training range fold back periodically, and `clip_inputs=True` clips them to the range instead.
 Every qubit count of
@@ -97,6 +98,61 @@ ensembles.
     boosters. They still work, with a `FutureWarning`, until 1.0; combining them with an
     explicit `weak_learner` is an error. `QNNRegressor(learning_rate=...)` is likewise
     deprecated in favour of `learning_rate_init`.
+
+### Choosing a circuit
+
+`QNNRegressor` picks its circuit by name. `ansatz="qcnn"` (the default) pools the qubits down
+to a readout; `ansatz="hardware_efficient"` stacks layers of `ry`/`rz` rotations and `cz`
+entanglers on every qubit and reads out the mean of `Z` over all of them. `depth` is the number
+of rotation-plus-entangler blocks (default 2); `conv_reps` and `share_weights` belong to the
+QCNN, and combining them with the hardware-efficient ansatz raises a `ValueError`. For another
+entangling pattern, call `qascade.circuits.hardware_efficient_ansatz(n, entanglement="ring")`
+(or `"full"`) yourself and register it, as shown below.
+
+```python
+import numpy as np
+from qascade import QNNRegressor
+
+rng = np.random.default_rng(0)
+X = rng.uniform(-1, 1, size=(30, 2))
+y = np.sin(2 * X[:, 0]) + X[:, 1]
+model = QNNRegressor(
+    n_qubits=2, ansatz="hardware_efficient", depth=2, max_iter=5, random_state=0
+).fit(X, y)
+print(model.weights_.shape)
+```
+
+**Data re-uploading.** `reuploading=k` applies the feature map before each of the first `k`
+blocks of the ansatz instead of once at the start, always with the same data columns, so the
+circuit still has one parameter per feature. It needs an ansatz with blocks, so `k` is at most
+`depth` with `"hardware_efficient"`; the QCNN raises a `ValueError` for `k > 1`, because its
+qubits are pooled away. The default `1` changes nothing. Re-uploading puts data after trainable
+gates, so the built-in simulator takes its per-row gradient path (still exact).
+
+```python
+model = QNNRegressor(
+    n_qubits=2, ansatz="hardware_efficient", depth=2, reuploading=2, max_iter=5, random_state=0
+).fit(X, y)
+print(model.predict(X[:2]).shape)
+```
+
+**Registering your own.** `register_ansatz(name, factory)` and `register_feature_map(name,
+factory)` make a circuit available by name. An ansatz factory is called as
+`factory(n_qubits) -> QuantumCircuit` (its parameters are the weights); a feature-map factory as
+`factory(n_qubits, n_features) -> QuantumCircuit` (its parameters are the features). Registering
+an existing name raises unless `overwrite=True`, and the built-in names cannot be replaced. The
+registry lives in the process: a saved model stores only the name, so run the same
+`register_*` call before `load_model`.
+
+```python
+from functools import partial
+
+from qascade.circuits import hardware_efficient_ansatz, register_ansatz
+
+register_ansatz("he_ring", partial(hardware_efficient_ansatz, entanglement="ring"), overwrite=True)
+model = QNNRegressor(n_qubits=3, ansatz="he_ring", max_iter=3, random_state=0).fit(X, y)
+print(model.weights_.shape)
+```
 
 ### Classical weak learners
 
@@ -120,7 +176,7 @@ print(control.score(X, y), control.n_circuit_executions_)
 
 `qascade.learners.CircuitRegressor` trains any parameterised Qiskit circuit and can be passed as
 a `weak_learner`. `qascade.circuits` provides the building blocks (`angle_feature_map`,
-`qcnn_ansatz`, `build_qcnn`).
+`qcnn_ansatz`, `hardware_efficient_ansatz`, `build_qcnn`).
 
 ## Feature subspaces
 
