@@ -1049,7 +1049,20 @@ class CircuitRegressor(_BaseCircuitRegressor):
 
     @property
     def feature_capacity(self) -> int | None:
-        """Number of feature parameters: the learner encodes exactly this many features."""
+        """Number of feature parameters: the learner encodes exactly this many features.
+
+        Examples
+        --------
+        >>> from qiskit.circuit import ParameterVector, QuantumCircuit
+        >>> from qascade.learners import CircuitRegressor
+        >>> x, w = ParameterVector("x", 2), ParameterVector("w", 1)
+        >>> qc = QuantumCircuit(2)
+        >>> _ = qc.ry(x[0], 0)
+        >>> _ = qc.ry(x[1], 1)
+        >>> _ = qc.rz(w[0], 0)
+        >>> CircuitRegressor(qc, x, w).feature_capacity
+        2
+        """
         return len(self.feature_parameters)
 
     def _build(
@@ -1281,7 +1294,14 @@ class QNNRegressor(_BaseCircuitRegressor):
 
     @property
     def feature_capacity(self) -> int | None:
-        """``n_qubits`` for the ``"angle"`` feature map; ``None`` (unknown) for a callable."""
+        """``n_qubits`` for the ``"angle"`` feature map; ``None`` (unknown) for a callable.
+
+        Examples
+        --------
+        >>> from qascade.learners import QNNRegressor
+        >>> QNNRegressor(n_qubits=3).feature_capacity
+        3
+        """
         if isinstance(self.feature_map, str):
             return int(self.n_qubits)
         return None

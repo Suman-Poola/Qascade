@@ -49,6 +49,25 @@ class Checkpoint:
     ----------
     n_saved : int
         Number of checkpoints written so far.
+
+    Examples
+    --------
+    >>> import tempfile
+    >>> from sklearn.datasets import make_regression
+    >>> from sklearn.tree import DecisionTreeRegressor
+    >>> from qascade.boosting import QNNBoostRegressor
+    >>> from qascade.callbacks import Checkpoint
+    >>> from qascade.serialization import load_model
+    >>> X, y = make_regression(20, n_features=2, random_state=0)
+    >>> with tempfile.TemporaryDirectory() as tmp:
+    ...     checkpoint = Checkpoint(f"{tmp}/run.qascade", every=1)
+    ...     model = QNNBoostRegressor(
+    ...         weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+    ...     )
+    ...     _ = model.fit(X, y, monitor=checkpoint)
+    ...     restored = load_model(checkpoint.path)
+    ...     print(checkpoint.n_saved, restored.n_estimators_)
+    2 2
     """
 
     def __init__(self, path: str | PathLike[str], every: int = 1) -> None:

@@ -271,7 +271,14 @@ class BaseOptimizer(BaseEstimator, ABC):  # type: ignore[misc]
 
     @property
     def accepts_gradient(self) -> bool:
-        """Whether :meth:`minimize` uses ``value_and_gradient`` when it is given."""
+        """Whether :meth:`minimize` uses ``value_and_gradient`` when it is given.
+
+        Examples
+        --------
+        >>> from qascade.optimizers import SPSA, Adam
+        >>> Adam().accepts_gradient, SPSA().accepts_gradient
+        (True, False)
+        """
         return self.requires_gradient
 
     def minimize(
@@ -1039,7 +1046,16 @@ class ScipyOptimizer(BaseOptimizer):
 
     @property
     def accepts_gradient(self) -> bool:
-        """Whether the chosen method uses ``value_and_gradient``."""
+        """Whether the chosen method uses ``value_and_gradient``.
+
+        Examples
+        --------
+        >>> from qascade.optimizers import ScipyOptimizer
+        >>> ScipyOptimizer(method="L-BFGS-B").accepts_gradient
+        True
+        >>> ScipyOptimizer(method="COBYLA").accepts_gradient
+        False
+        """
         return _canonical_method(self.method) in _GRADIENT_METHODS
 
     def _validate_params(self) -> None:

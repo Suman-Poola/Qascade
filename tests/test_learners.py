@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import doctest
 import pickle
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +20,6 @@ from sklearn.datasets import make_moons
 from sklearn.utils._param_validation import InvalidParameterError
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
-from qascade import learners
 from qascade.circuits import angle_feature_map, build_qcnn, qcnn_ansatz
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import StatevectorEngine, _statevector
@@ -73,12 +71,6 @@ def mse_of_mean(y: np.ndarray) -> float:
 # --------------------------------------------------------------------------------------------
 # learning
 # --------------------------------------------------------------------------------------------
-
-
-def test_doctests() -> None:
-    result = doctest.testmod(learners, optionflags=doctest.ELLIPSIS)
-    assert result.attempted > 0
-    assert result.failed == 0
 
 
 def test_fits_1d_regression_better_than_mean() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import doctest
 from math import ceil, log2, pi
 from typing import Any
 
@@ -654,12 +653,6 @@ def test_registries() -> None:
         get_ansatz(3)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="name or a callable"):
         get_feature_map(None)  # type: ignore[arg-type]
-
-
-def test_docstring_examples() -> None:
-    result = doctest.testmod(circuits, raise_on_error=False)
-    assert result.attempted > 0
-    assert result.failed == 0
 
 
 # ------------------------------------------------------------------------------------------

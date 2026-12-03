@@ -200,6 +200,12 @@ class BaseLoss(ABC):
         change of any raw prediction in one line-search step. ``inf`` for regression losses
         (their minimum along a non-zero direction is always attained); classification losses
         use a finite cap because on separable data the minimum lies at infinity.
+
+    Examples
+    --------
+    >>> from qascade.losses import BaseLoss, LogLoss, SquaredError
+    >>> isinstance(SquaredError(), BaseLoss), LogLoss().is_classification
+    (True, True)
     """
 
     n_outputs: int = 1
@@ -223,6 +229,14 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples,)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> SquaredError().per_sample_loss(y, raw).tolist()
+        [0.5, 0.0, 0.0]
         """
 
     @abstractmethod
@@ -239,6 +253,14 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples, n_outputs)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> SquaredError().gradient(y, raw)[:, 0].tolist()
+        [-1.0, 0.0, 0.0]
         """
 
     @abstractmethod
@@ -257,6 +279,13 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_outputs,)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import LogLoss
+        >>> LogLoss().init_raw_prediction(np.array([0, 0, 1])).shape
+        (1,)
         """
 
     # ---- generic implementations ----------------------------------------------------------
@@ -277,6 +306,14 @@ class BaseLoss(ABC):
         -------
         float
             ``sum_i w_i * l_i / sum_i w_i``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> round(float(SquaredError().loss(y, raw)), 3)
+        0.167
         """
         y_arr = _as_1d(y)
         w = _as_weights(sample_weight, y_arr.size)
@@ -299,6 +336,14 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples, n_outputs)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> SquaredError().negative_gradient(y, raw)[:, 0].tolist()
+        [1.0, 0.0, 0.0]
         """
         return -self.gradient(y, raw)
 
@@ -315,6 +360,17 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples, n_outputs) or None
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> from qascade.losses import AbsoluteError
+        >>> AbsoluteError().hessian(y, raw) is None
+        True
+        >>> SquaredError().hessian(y, raw).shape
+        (3, 1)
         """
         return None
 
@@ -350,6 +406,15 @@ class BaseLoss(ABC):
         ndarray of shape (n_outputs,)
             Finite steps. A column whose direction is zero on every positively weighted sample
             gets step 0. ``loss(y, raw + direction * step)`` never exceeds ``loss(y, raw)``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> steps = SquaredError().line_search(y, raw, np.ones((3, 1)))
+        >>> round(float(steps[0]), 3)
+        0.333
         """
         y_arr, current, d, w = self._line_search_inputs(y, raw, direction, sample_weight)
         n_out = current.shape[1]
@@ -425,6 +490,17 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples, n_classes)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> try:
+        ...     SquaredError().predict_proba(raw)
+        ... except NotImplementedError as err:
+        ...     print(err)
+        SquaredError is not a classification loss.
         """
         raise NotImplementedError(f"{type(self).__name__} is not a classification loss.")
 
@@ -439,6 +515,13 @@ class BaseLoss(ABC):
         Returns
         -------
         ndarray of shape (n_samples, n_classes)
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import LogLoss
+        >>> LogLoss().predict_log_proba(np.array([[0.0], [2.0]])).shape
+        (2, 2)
         """
         with np.errstate(divide="ignore"):
             return np.log(self.predict_proba(raw))
@@ -459,6 +542,17 @@ class BaseLoss(ABC):
         -------
         ndarray of shape (n_samples, n_outputs)
             ``raw`` itself (not a copy) for the identity link.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> from qascade.losses import PoissonLoss
+        >>> PoissonLoss().inverse_link(np.zeros((2, 1))).tolist()
+        [[1.0], [1.0]]
+        >>> SquaredError().inverse_link(raw) is raw
+        True
         """
         return np.asarray(raw)
 
@@ -841,6 +935,17 @@ class HuberLoss(BaseLoss):
         -------
         float
             The new ``delta_``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qascade.losses import SquaredError
+        >>> y, raw = np.array([1.0, 2.0, 3.0]), np.array([[0.0], [2.0], [3.0]])
+        >>> from qascade.losses import HuberLoss
+        >>> HuberLoss(delta=0.5).update_delta(y, raw)
+        0.5
+        >>> HuberLoss().update_delta(y, raw) > 0
+        True
         """
         if self.delta is not None:
             self.delta_ = self.delta
@@ -1017,6 +1122,14 @@ class MultinomialLoss(BaseLoss):
         ----------
         n_classes : int
             At least 2.
+
+        Examples
+        --------
+        >>> from qascade.losses import MultinomialLoss
+        >>> loss = MultinomialLoss()
+        >>> loss.set_n_classes(3)
+        >>> loss.n_outputs
+        3
         """
         if isinstance(n_classes, bool) or not isinstance(n_classes, int | np.integer):
             raise TypeError(f"n_classes must be an int; got {n_classes!r}.")

@@ -1464,6 +1464,18 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
         Returns
         -------
         ndarray of shape (n_samples,)
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_regression
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostRegressor
+        >>> X, y = make_regression(20, n_features=2, random_state=0)
+        >>> model = QNNBoostRegressor(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> model.predict(X[:3]).shape
+        (3,)
         """
         raw = self._raw_predict(X)  # checks that the model is fitted before using loss_
         return self.loss_.inverse_link(raw)[:, 0]
@@ -1480,6 +1492,18 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
         ------
         ndarray of shape (n_samples,)
             Exactly ``n_estimators_`` arrays; the last equals :meth:`predict`.
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_regression
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostRegressor
+        >>> X, y = make_regression(20, n_features=2, random_state=0)
+        >>> model = QNNBoostRegressor(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> [p.shape for p in model.staged_predict(X[:3])]
+        [(3,), (3,)]
         """
         for raw in self._staged_raw_predict(X):
             yield self.loss_.inverse_link(raw)[:, 0]
@@ -1857,6 +1881,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         Returns
         -------
         ndarray of shape (n_samples,) or (n_samples, n_classes)
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> clf.decision_function(X[:3]).shape
+        (3,)
         """
         return self._decision(self._raw_predict(X))
 
@@ -1872,6 +1908,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         ------
         ndarray of shape (n_samples,) or (n_samples, n_classes)
             Exactly ``n_estimators_`` arrays.
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> len(list(clf.staged_decision_function(X[:3])))
+        2
         """
         for raw in self._staged_raw_predict(X):
             yield self._decision(raw)
@@ -1888,6 +1936,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         -------
         ndarray of shape (n_samples, n_classes)
             Columns follow ``classes_``.
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> clf.predict_proba(X[:3]).shape
+        (3, 2)
         """
         raw = self._raw_predict(X)  # checks that the model is fitted before using loss_
         return self.loss_.predict_proba(raw)
@@ -1903,6 +1963,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         Returns
         -------
         ndarray of shape (n_samples, n_classes)
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> bool((clf.predict_log_proba(X[:3]) <= 0).all())
+        True
         """
         raw = self._raw_predict(X)
         return self.loss_.predict_log_proba(raw)
@@ -1919,6 +1991,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         ------
         ndarray of shape (n_samples, n_classes)
             Exactly ``n_estimators_`` arrays.
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> [p.shape for p in clf.staged_predict_proba(X[:3])]
+        [(3, 2), (3, 2)]
         """
         for raw in self._staged_raw_predict(X):
             yield self.loss_.predict_proba(raw)
@@ -1934,6 +2018,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         Returns
         -------
         ndarray of shape (n_samples,)
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> clf.predict(X[:3]).shape
+        (3,)
         """
         return self._labels_from_proba(self.predict_proba(X))
 
@@ -1949,6 +2045,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         ------
         ndarray of shape (n_samples,)
             Exactly ``n_estimators_`` arrays; the last equals :meth:`predict`.
+
+        Examples
+        --------
+        >>> from sklearn.datasets import make_moons
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> from qascade.boosting import QNNBoostClassifier
+        >>> X, y = make_moons(40, noise=0.2, random_state=0)
+        >>> clf = QNNBoostClassifier(
+        ...     weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=2
+        ... ).fit(X, y)
+        >>> len(list(clf.staged_predict(X[:3])))
+        2
         """
         for proba in self.staged_predict_proba(X):
             yield self._labels_from_proba(proba)
