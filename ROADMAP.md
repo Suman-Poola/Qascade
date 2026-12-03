@@ -128,8 +128,7 @@ Models:
 
 - **More circuits.** Data re-uploading (encoding repeated between trainable layers), ZZ and IQP
   feature maps, and a hardware-efficient ansatz.
-  - Done: the hardware-efficient ansatz, re-uploading and the registry. In progress: ZZ and
-    IQP maps.
+  - Done: the hardware-efficient ansatz, re-uploading, the registry, and ZZ and IQP maps.
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.

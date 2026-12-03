@@ -367,8 +367,12 @@ path = Path("run.qascade")
 
 with Session(backend=backend) as session:
     learner = QNNRegressor(
-        n_qubits=2, max_iter=1, random_state=0, precision=0.05,
-        estimator=EstimatorV2(mode=session), pass_manager=pm,
+        n_qubits=2,
+        max_iter=1,
+        random_state=0,
+        precision=0.05,
+        estimator=EstimatorV2(mode=session),
+        pass_manager=pm,
     )
     model = QNNBoostClassifier(weak_learner=learner, n_estimators=1, random_state=0)
     model.fit(X, y, monitor=Checkpoint(path))
@@ -408,8 +412,12 @@ path = Path("run.qascade")
 
 with Session(backend=backend) as session:
     learner = QNNRegressor(
-        n_qubits=4, max_iter=5, random_state=0, precision=0.05,
-        estimator=EstimatorV2(mode=session), pass_manager=pm,
+        n_qubits=4,
+        max_iter=5,
+        random_state=0,
+        precision=0.05,
+        estimator=EstimatorV2(mode=session),
+        pass_manager=pm,
     )
     model = QNNBoostClassifier(
         weak_learner=learner, n_estimators=20, max_circuit_executions=50_000, random_state=0

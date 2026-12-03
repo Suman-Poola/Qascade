@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ZZ and IQP feature maps (`zz_feature_map`, `iqp_feature_map`, names `"zz"` and `"iqp"`).
+  The products of features are computed before the circuit, through a
+  `metadata["feature_transform"]` hook (`PairwiseProducts`); the ZZ map matches Qiskit's.
+- A user-guide section on IBM Runtime sessions and batch mode, with a local-mode example.
 - A `monitor` argument of the boosters' `fit`, as in scikit-learn's gradient boosting. It is
   called after every stage with the stage index, the model and a dict of progress values
   (losses, circuit executions, elapsed time); returning a true value stops fitting. Inside
@@ -87,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A booster's `attach()` (and `load_model(..., estimator=...)`) also attaches the
+  `weak_learner` template, so a `warm_start` fit after loading no longer fails when the
+  learner uses `precision`.
 - A fitted learner's `usage_` no longer counts other threads' work when several threads call
   `predict` on it at once, and concurrent calls no longer lose updates to a compiled circuit's
   `usage`.
