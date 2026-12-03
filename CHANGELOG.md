@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Transpiled circuits are cached, so boosting stages and refits that use the same pass manager
+  transpile once (a 3-stage fit on a fake 5-qubit device transpiles once instead of three
+  times). The cache holds 32 circuits; `qascade.execution.clear_transpile_cache()`
+  empties it. Do not change a pass manager after passing it.
+- The learners' `estimator` documentation shows how to limit the PUB size with
+  `PrimitiveEngine(estimator, pass_manager=..., max_batch_size=n)`.
 - Quantile and Poisson losses for `QNNBoostRegressor`: `QuantileLoss(alpha)` and
   `PoissonLoss` (log link: `predict` returns `exp` of the raw score), also as
   `loss="quantile"` and `loss="poisson"`. `BaseLoss.inverse_link` maps raw scores to

@@ -14,7 +14,7 @@ from qiskit.primitives import BaseEstimatorV2
 
 from qascade._typing import PassManagerLike
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, ResourceUsage
-from qascade.execution._primitive import PrimitiveEngine
+from qascade.execution._primitive import PrimitiveEngine, clear_transpile_cache
 from qascade.execution._statevector import StatevectorEngine
 
 __all__ = [
@@ -23,6 +23,7 @@ __all__ = [
     "PrimitiveEngine",
     "ResourceUsage",
     "StatevectorEngine",
+    "clear_transpile_cache",
     "resolve_engine",
 ]
 
