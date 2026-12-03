@@ -48,6 +48,17 @@ mkdocs build --strict           # what CI runs; warnings are errors
 
 `pre-commit run --all-files` runs the lint, format and type checks together.
 
+## Benchmarks
+
+Changes that affect performance should show their effect. Run the quick benchmark before and
+after the change, and include both Markdown tables in the pull request:
+
+```bash
+python benchmarks/run.py --quick
+```
+
+See [docs/benchmarks.md](docs/benchmarks.md) for what is measured and how to read the numbers.
+
 ## Coding standards
 
 - **Docstrings:** NumPy style, on every public module, class, function and method.

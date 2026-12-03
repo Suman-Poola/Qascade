@@ -25,6 +25,7 @@ nav:
   - Home: index.md
   - Installation: installation.md
   - User guide: user-guide.md
+  - Benchmarks: benchmarks.md
   - API reference: api.md
   - Decision log: decisions.md
   - Roadmap: roadmap.md
