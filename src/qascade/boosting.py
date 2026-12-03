@@ -828,7 +828,7 @@ class _BaseQNNBoost(BaseEstimator):
             for est in estimators[-1]:
                 usage = getattr(est, "usage_", None)
                 if usage is not None:
-                    running_usage = usage if running_usage is None else running_usage + usage
+                    running_usage = usage.copy() if running_usage is None else running_usage + usage
             stop = False
             message = ""
             val: float | None = None

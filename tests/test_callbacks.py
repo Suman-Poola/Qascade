@@ -303,3 +303,15 @@ def test_logging_early_stop_message_matches_print(caplog, capsys):
 def test_null_handler_installed():
     handlers = logging.getLogger("qascade").handlers
     assert any(isinstance(h, logging.NullHandler) for h in handlers)
+
+
+def test_booster_usage_is_not_shared_with_a_learner():
+    X, y = make_regression(20, n_features=2, random_state=0)
+    model = QNNBoostRegressor(
+        n_estimators=1, weak_learner=QNNRegressor(n_qubits=2, max_iter=2), random_state=0
+    ).fit(X, y / np.abs(y).max())
+    learner = model.estimators_[0][0]
+    assert model.usage_ is not learner.usage_
+    before = model.usage_.circuit_executions
+    learner.predict(X)
+    assert model.usage_.circuit_executions == before
