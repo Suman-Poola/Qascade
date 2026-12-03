@@ -461,7 +461,199 @@ def test_expected_failed_checks():
     tree_classifier = QNNBoostClassifier(weak_learner=_tree())
     tie_check = "check_sample_weight_equivalence_on_dense_data"
     assert tie_check in expected_failed_checks(tree_classifier)
-    assert set(expected_failed_checks(QNNBoostClassifier(weak_learner=Ridge()))) == only_n_iter
+    classifier_failed = set(expected_failed_checks(QNNBoostClassifier(weak_learner=Ridge())))
+    assert classifier_failed == only_n_iter | {"check_class_weight_classifiers"}
     assert not hasattr(
         QNNBoostRegressor(weak_learner=_tree()).fit([[0.0], [1.0]], [0, 1]), "n_iter_"
     )
+
+
+# ---------------------------------------------------------------- quantile and Poisson losses
+
+
+def test_quantile_regressor_coverage():
+    from qascade.losses import QuantileLoss
+
+    rng = np.random.default_rng(0)
+    X = rng.uniform(-1, 1, size=(600, 2))
+    y = X[:, 0] + rng.normal(size=600)
+    for alpha in (0.2, 0.8):
+        model = QNNBoostRegressor(
+            loss=QuantileLoss(alpha=alpha), weak_learner=_tree(2), n_estimators=30, random_state=0
+        ).fit(X, y)
+        assert abs(np.mean(y < model.predict(X)) - alpha) < 0.07
+    default = QNNBoostRegressor(loss="quantile", weak_learner=_tree(2), n_estimators=5)
+    assert default.fit(X, y).loss_.alpha == 0.9
+
+
+def test_poisson_regressor_predictions_positive_and_follow_sklearn():
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    rng = np.random.default_rng(1)
+    X = rng.uniform(0, 1, size=(400, 2))
+    y = rng.poisson(np.exp(0.5 + 2 * X[:, 0]))
+    model = QNNBoostRegressor(
+        loss="poisson", weak_learner=_tree(2), n_estimators=40, random_state=0
+    ).fit(X, y)
+    pred = model.predict(X)
+    assert np.all(pred > 0)
+    reference = HistGradientBoostingRegressor(loss="poisson", max_iter=40).fit(X, y).predict(X)
+    assert np.corrcoef(pred, reference)[0, 1] > 0.9
+    assert np.corrcoef(pred, X[:, 0])[0, 1] > 0.8
+    staged = list(model.staged_predict(X))
+    np.testing.assert_array_equal(staged[-1], pred)
+    first_raw = model.init_raw_prediction_[0] + model.estimator_weights_[0, 0] * (
+        model.estimators_[0][0].predict(X[:, model.estimator_features_[0][0]])
+    )
+    np.testing.assert_allclose(staged[0], np.exp(first_raw))
+    assert model.train_score_[-1] < model.train_score_[0]
+
+
+def test_poisson_regressor_rejects_invalid_targets():
+    X = np.arange(10.0).reshape(-1, 1)
+    model = QNNBoostRegressor(loss="poisson", weak_learner=_tree(1))
+    with pytest.raises(ValueError, match="non-negative"):
+        model.fit(X, np.arange(10.0) - 3)
+    with pytest.raises(ValueError, match="positive"):
+        model.fit(X, np.zeros(10))
+
+
+def test_existing_losses_predict_unchanged(regression_data):
+    X, y = regression_data
+    for loss in ("squared_error", "absolute_error", "huber"):
+        model = QNNBoostRegressor(loss=loss, weak_learner=_tree(2), n_estimators=5).fit(X, y)
+        raw = model._raw_predict(X)[:, 0]
+        np.testing.assert_array_equal(model.predict(X), raw)
+        np.testing.assert_array_equal(list(model.staged_predict(X))[-1], raw)
+
+
+# ---------------------------------------------------------------- class_weight
+
+
+def _imbalanced():
+    return make_classification(
+        n_samples=300, n_features=5, n_informative=3, weights=[0.85], flip_y=0.05, random_state=2
+    )
+
+
+@pytest.mark.parametrize("early", [None, 3])
+def test_balanced_class_weight_equals_sample_weight(early):
+    from sklearn.utils.class_weight import compute_sample_weight
+
+    X, y = _imbalanced()
+    kw = {"weak_learner": _tree(2), "n_estimators": 8, "random_state": 0, "n_iter_no_change": early}
+    a = QNNBoostClassifier(class_weight="balanced", **kw).fit(X, y)
+    b = QNNBoostClassifier(**kw).fit(X, y, sample_weight=compute_sample_weight("balanced", y))
+    np.testing.assert_array_equal(a.predict_proba(X), b.predict_proba(X))
+    if early:
+        np.testing.assert_array_equal(a.validation_score_, b.validation_score_)
+
+
+def test_class_weight_dict_multiplies_sample_weight_and_multiclass():
+    X, y = load_iris(return_X_y=True)
+    sw = np.random.default_rng(0).uniform(0.5, 2, len(y))
+    cw = {0: 1.0, 1: 2.0, 2: 0.5}
+    kw = {"weak_learner": _tree(2), "n_estimators": 5, "random_state": 0}
+    a = QNNBoostClassifier(class_weight=cw, **kw).fit(X, y, sample_weight=sw)
+    b = QNNBoostClassifier(**kw).fit(X, y, sample_weight=sw * np.array([1.0, 2.0, 0.5])[y])
+    np.testing.assert_array_equal(a.predict_proba(X), b.predict_proba(X))
+
+
+def test_class_weight_changes_predictions_default_unchanged():
+    X, y = _imbalanced()
+    kw = {"weak_learner": _tree(2), "n_estimators": 8, "random_state": 0}
+    base = QNNBoostClassifier(**kw).fit(X, y)
+    same = QNNBoostClassifier(class_weight=None, **kw).fit(X, y)
+    np.testing.assert_array_equal(base.predict_proba(X), same.predict_proba(X))
+    balanced = QNNBoostClassifier(class_weight="balanced", **kw).fit(X, y)
+    assert balanced.predict(X).mean() > base.predict(X).mean()
+
+
+def test_class_weight_invalid_and_clone_gridsearch():
+    from sklearn.base import clone
+    from sklearn.model_selection import GridSearchCV
+
+    X, y = _imbalanced()
+    with pytest.raises(ValueError, match="class_weight"):
+        QNNBoostClassifier(class_weight="auto", weak_learner=_tree()).fit(X, y)
+    est = QNNBoostClassifier(class_weight={0: 1, 1: 3}, weak_learner=_tree(1), n_estimators=3)
+    assert clone(est).get_params()["class_weight"] == {0: 1, 1: 3}
+    grid = GridSearchCV(est, {"class_weight": [None, "balanced"]}, cv=2).fit(X, y)
+    assert grid.best_params_["class_weight"] in (None, "balanced")
+
+
+# ---------------------------------------------------------------- user-supplied validation set
+
+
+def test_validation_set_disables_internal_split(regression_data):
+    X, y = regression_data
+    X_tr, y_tr, X_va, y_va = X[:150], y[:150], X[150:], y[150:]
+    kw = {"weak_learner": _tree(2), "n_estimators": 10, "n_iter_no_change": 20, "random_state": 0}
+    model = QNNBoostRegressor(validation_fraction=0.5, **kw).fit(X_tr, y_tr, X_val=X_va, y_val=y_va)
+    other = QNNBoostRegressor(validation_fraction=0.1, **kw).fit(X_tr, y_tr, X_val=X_va, y_val=y_va)
+    np.testing.assert_array_equal(model.validation_score_, other.validation_score_)
+    # trained on all of X_tr, like a fit without early stopping
+    plain = QNNBoostRegressor(**{**kw, "n_iter_no_change": None}).fit(X_tr, y_tr)
+    np.testing.assert_array_equal(model.predict(X_va), plain.predict(X_va))
+    expected = [np.mean((y_va - p) ** 2) / 2 for p in model.staged_predict(X_va)]
+    np.testing.assert_allclose(model.validation_score_, expected)
+
+
+def test_validation_set_weights_and_classifier_labels(binary_data):
+    from sklearn.metrics import log_loss
+
+    X, y = binary_data
+    kw = {"weak_learner": _tree(2), "n_estimators": 6, "n_iter_no_change": 10, "random_state": 0}
+    sw_val = np.random.default_rng(0).uniform(0.5, 2, 50)
+    clf = QNNBoostClassifier(**kw).fit(
+        X[:150], y[:150], X_val=X[150:], y_val=y[150:], sample_weight_val=sw_val
+    )
+    proba = list(clf.staged_predict_proba(X[150:]))
+    expected = [log_loss(y[150:], p, sample_weight=sw_val) for p in proba]
+    np.testing.assert_allclose(clf.validation_score_, expected)
+    with pytest.raises(ValueError, match="not among the classes"):
+        QNNBoostClassifier(**kw).fit(X[:150], y[:150], X_val=X[150:], y_val=y[150:] + 5)
+
+
+def test_validation_set_argument_errors(regression_data):
+    X, y = regression_data
+    kw = {"weak_learner": _tree(1), "n_estimators": 3, "random_state": 0}
+    early = QNNBoostRegressor(n_iter_no_change=2, **kw)
+    with pytest.raises(ValueError, match="y_val was not provided"):
+        early.fit(X, y, X_val=X[:20])
+    with pytest.raises(ValueError, match="X_val was not provided"):
+        early.fit(X, y, y_val=y[:20])
+    with pytest.raises(ValueError, match="without X_val"):
+        early.fit(X, y, sample_weight_val=np.ones(20))
+    with pytest.raises(ValueError, match="early stopping is off"):
+        QNNBoostRegressor(**kw).fit(X, y, X_val=X[:20], y_val=y[:20])
+    with pytest.raises(ValueError, match="features"):
+        early.fit(X, y, X_val=X[:20, :2], y_val=y[:20])
+    with pytest.raises(ValueError, match="inconsistent"):
+        early.fit(X, y, X_val=X[:20], y_val=y[:19])
+    with pytest.raises(ValueError, match="non-zero"):
+        early.fit(X, y, X_val=X[:20], y_val=y[:20], sample_weight_val=np.zeros(20))
+
+
+def test_validation_set_with_warm_start_and_monitor(regression_data):
+    X, y = regression_data
+    kw = {"weak_learner": _tree(2), "n_iter_no_change": 50, "random_state": 0, "warm_start": True}
+    model = QNNBoostRegressor(n_estimators=4, **kw)
+    model.fit(X[:100], y[:100], X_val=X[100:150], y_val=y[100:150])
+    first = model.validation_score_.copy()
+    seen = []
+    model.set_params(n_estimators=8)
+    model.fit(
+        X[:100],
+        y[:100],
+        monitor=lambda i, m, info: seen.append(info["validation_loss"]),
+        X_val=X[150:],
+        y_val=y[150:],
+    )
+    assert len(seen) == 4
+    assert all(v is not None for v in seen)
+    assert model.validation_score_.shape == (8,)
+    # earlier stages were rescored on the new validation set
+    assert not np.allclose(model.validation_score_[:4], first)
+    expected = [np.mean((y[150:] - p) ** 2) / 2 for p in model.staged_predict(X[150:])]
+    np.testing.assert_allclose(model.validation_score_, expected)

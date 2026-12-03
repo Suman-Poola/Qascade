@@ -46,7 +46,8 @@ print([round(float((p == y).mean()), 2) for p in clf.staged_predict(X)])
 
 ### Losses
 
-Regression losses are `"squared_error"` (default), `"absolute_error"` and `"huber"`.
+Regression losses are `"squared_error"` (default), `"absolute_error"`, `"huber"`,
+`"quantile"` and `"poisson"`.
 Classification uses `"log_loss"`. You can also pass an instance of a loss class from
 `qascade.losses`, including `CustomLoss` for a loss of your own. The gradient function returns
 the derivative of the loss with respect to the raw prediction.
@@ -63,6 +64,50 @@ reg = QNNBoostRegressor(
     loss=quartic, weak_learner=QNNRegressor(max_iter=5), n_estimators=3, random_state=0
 ).fit(X, y)
 print(np.isfinite(reg.predict(X)).all())
+```
+
+#### Quantile and Poisson losses
+
+`"quantile"` is the pinball loss at `alpha=0.9`; pass `QuantileLoss(alpha=0.5)` for another
+level. Its initial prediction is the weighted `alpha`-quantile of `y`, and the line search is
+exact (a weighted quantile of the ratios `residual / output`), so about a fraction `alpha` of
+the training targets ends up below the predictions. `"poisson"` is the half Poisson deviance
+with a log link for counts and rates: `y` must be non-negative with a positive sum, the boosted
+raw score is the log of the mean, and `predict` and `staged_predict` return its exponential, so
+they are always positive.
+
+```python
+import numpy as np
+from qascade import QNNBoostRegressor
+from qascade.losses import QuantileLoss
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(0)
+X = rng.uniform(size=(80, 2))
+counts = rng.poisson(np.exp(1 + X[:, 0]))
+tree = DecisionTreeRegressor(max_depth=2)
+poisson = QNNBoostRegressor(loss="poisson", weak_learner=tree, n_estimators=5).fit(X, counts)
+upper = QNNBoostRegressor(loss=QuantileLoss(0.8), weak_learner=tree, n_estimators=5).fit(X, counts)
+print(bool((poisson.predict(X) > 0).all()), round(float((counts < upper.predict(X)).mean()), 1))
+```
+
+#### Class weights
+
+`QNNBoostClassifier(class_weight="balanced")` (or a dict from label to weight) works as in
+scikit-learn: the weights are computed from `y` and multiplied into `sample_weight`, so they
+act on the initial prediction, every weak-learner fit, the line search, the training loss and
+the early-stopping validation loss of the internal split. The default `None` changes nothing.
+
+```python
+from qascade import QNNBoostClassifier
+from sklearn.datasets import make_classification
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_classification(80, n_features=4, weights=[0.9], random_state=0)
+clf = QNNBoostClassifier(
+    class_weight="balanced", weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=5
+).fit(X, y)
+print(clf.predict(X).mean() > 0.1)
 ```
 
 ### Optimisers
@@ -521,6 +566,26 @@ model = QNNBoostClassifier(
     random_state=0,
 ).fit(X, y)
 print(model.n_estimators_, model.validation_score_.shape)
+```
+
+To validate on data of your own, pass `X_val` and `y_val` (and optionally
+`sample_weight_val`) to `fit`, as in scikit-learn's histogram boosting. No internal split is
+made then: all of `X` is used for training and `validation_fraction` is ignored. They need
+`n_iter_no_change` to be set (otherwise `fit` raises a `ValueError`), and the classifier's
+`y_val` may only contain labels of `y`. `class_weight` is not applied to a validation set you
+pass. With `warm_start=True`, a later `fit` rescores the stages already fitted on the
+validation set of that call, so `validation_score_` always refers to the latest one.
+
+```python
+from qascade import QNNBoostRegressor
+from sklearn.datasets import make_regression
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_regression(60, n_features=3, noise=1.0, random_state=0)
+model = QNNBoostRegressor(
+    n_estimators=10, weak_learner=DecisionTreeRegressor(max_depth=2), n_iter_no_change=3
+).fit(X[:40], y[:40], X_val=X[40:], y_val=y[40:])
+print(model.validation_score_.shape == (model.n_estimators_,))
 ```
 
 ## Monitoring, checkpoints and resuming

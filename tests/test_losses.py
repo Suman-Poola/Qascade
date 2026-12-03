@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import doctest
 
 import numpy as np
@@ -16,6 +17,8 @@ from qascade.losses import (
     HuberLoss,
     LogLoss,
     MultinomialLoss,
+    PoissonLoss,
+    QuantileLoss,
     SquaredError,
     _minimize_1d,
     _weighted_quantile,
@@ -44,6 +47,8 @@ def _problem(loss, rng, n=N, scale=1.0):
         y = (rng.uniform(size=n) < 0.4).astype(float)
     elif isinstance(loss, MultinomialLoss):
         y = rng.integers(0, k, n).astype(float)
+    elif isinstance(loss, PoissonLoss):
+        y = rng.poisson(2.0, n).astype(float)
     else:
         y = scale * rng.normal(size=n)
     raw = scale * rng.normal(size=(n, k))
@@ -58,13 +63,27 @@ def _all_losses():
         AbsoluteError(),
         HuberLoss(),
         HuberLoss(delta=0.7),
+        QuantileLoss(),
+        QuantileLoss(alpha=0.2),
+        PoissonLoss(),
         LogLoss(),
         MultinomialLoss(3),
         _make_custom(),
     ]
 
 
-LOSS_IDS = ["squared", "absolute", "huber", "huber_fixed", "log", "multinomial", "custom"]
+LOSS_IDS = [
+    "squared",
+    "absolute",
+    "huber",
+    "huber_fixed",
+    "quantile",
+    "quantile_low",
+    "poisson",
+    "log",
+    "multinomial",
+    "custom",
+]
 
 
 @pytest.fixture(params=range(len(LOSS_IDS)), ids=LOSS_IDS)
@@ -80,7 +99,7 @@ def test_gradient_matches_finite_differences(loss):
     y, raw, _, _ = _problem(loss, rng)
     if isinstance(loss, HuberLoss):
         loss.update_delta(y, raw)
-    if isinstance(loss, AbsoluteError):
+    if isinstance(loss, AbsoluteError | QuantileLoss):
         # keep away from the kink at r = 0
         raw = raw + np.where(np.abs(y[:, None] - raw) < 1e-3, 0.1, 0.0)
     g = loss.gradient(y, raw)
@@ -346,7 +365,7 @@ def test_weighted_equals_replicated(loss, seed):
     counts[0] = max(counts[0], 1)
     idx = np.repeat(np.arange(y.size), counts)
     w = counts.astype(float)
-    loss_rep = _all_losses()[[type(x) for x in _all_losses()].index(type(loss))]
+    loss_rep = copy.deepcopy(loss)
     if isinstance(loss, HuberLoss):
         loss_rep = HuberLoss(delta=loss.delta)
         assert loss.update_delta(y, raw, w) == loss_rep.update_delta(y[idx], raw[idx])
@@ -576,3 +595,100 @@ def test_docstring_examples():
     result = doctest.testmod(losses_mod, optionflags=doctest.NORMALIZE_WHITESPACE)
     assert result.attempted > 0
     assert result.failed == 0
+
+
+# ---------------------------------------------------------------- quantile and Poisson
+
+
+def test_quantile_loss_values_and_errors():
+    loss = QuantileLoss(alpha=0.8)
+    y = np.array([1.0, 1.0])
+    raw = np.array([[0.0], [2.0]])
+    np.testing.assert_allclose(loss.per_sample_loss(y, raw), [0.8, 0.2])
+    np.testing.assert_allclose(loss.negative_gradient(y, raw).ravel(), [0.8, -0.2])
+    assert loss.gradient(y, np.ones((2, 1))).tolist() == [[0.0], [0.0]]
+    for bad in (0.0, 1.0, -0.1, "a"):
+        with pytest.raises(ValueError, match="alpha"):
+            QuantileLoss(alpha=bad)
+    assert repr(loss) == "QuantileLoss(alpha=0.8)"
+
+
+def test_quantile_init_is_weighted_quantile():
+    y = np.arange(10.0)
+    assert QuantileLoss(0.9).init_raw_prediction(y)[0] == 8.0
+    assert QuantileLoss(0.5).init_raw_prediction(y)[0] == AbsoluteError().init_raw_prediction(y)[0]
+    w = np.array([1.0] * 9 + [100.0])
+    assert QuantileLoss(0.5).init_raw_prediction(y, w)[0] == 9.0
+
+
+def test_quantile_line_search_exact_for_mixed_direction_signs():
+    rng = np.random.default_rng(3)
+    y, raw, d, w = _problem(QuantileLoss(0.3), rng)
+    loss = QuantileLoss(0.3)
+    step = loss.line_search(y, raw, d, w)[0]
+    grid = step + np.linspace(-0.5, 0.5, 2001)
+    values = [loss.loss(y, raw + g * d, w) for g in grid]
+    assert loss.loss(y, raw + step * d, w) <= min(values) + 1e-12
+
+
+def test_quantile_alpha_half_is_half_absolute_error():
+    rng = np.random.default_rng(4)
+    y, raw, d, w = _problem(AbsoluteError(), rng)
+    q, a = QuantileLoss(0.5), AbsoluteError()
+    np.testing.assert_allclose(q.per_sample_loss(y, raw), 0.5 * a.per_sample_loss(y, raw))
+    np.testing.assert_allclose(q.line_search(y, raw, d, w), a.line_search(y, raw, d, w))
+
+
+def test_poisson_loss_known_values_and_link():
+    loss = PoissonLoss()
+    y = np.array([0.0, 2.0])
+    raw = np.log(np.array([[1.5], [2.0]]))
+    np.testing.assert_allclose(loss.per_sample_loss(y, raw), [1.5, 0.0], atol=1e-12)
+    np.testing.assert_allclose(loss.negative_gradient(y, raw).ravel(), [-1.5, 0.0], atol=1e-12)
+    np.testing.assert_allclose(loss.inverse_link(raw).ravel(), [1.5, 2.0])
+    assert loss.init_raw_prediction(np.array([1.0, 3.0]))[0] == pytest.approx(np.log(2.0))
+    assert loss.init_raw_prediction(y, [3.0, 1.0])[0] == pytest.approx(np.log(0.5))
+
+
+def test_poisson_matches_sklearn_half_poisson_loss():
+    from sklearn._loss.loss import HalfPoissonLoss
+
+    rng = np.random.default_rng(5)
+    y = rng.poisson(3.0, 30).astype(float)
+    raw = rng.normal(size=30)
+    ours = PoissonLoss().per_sample_loss(y, raw.reshape(-1, 1))
+    theirs = HalfPoissonLoss().loss(y_true=y, raw_prediction=raw)
+    # scikit-learn drops the term that does not depend on the prediction
+    from scipy.special import xlogy
+
+    np.testing.assert_allclose(ours - (xlogy(y, y) - y), theirs)
+    np.testing.assert_allclose(
+        PoissonLoss().gradient(y, raw.reshape(-1, 1)).ravel(),
+        HalfPoissonLoss().gradient(y_true=y, raw_prediction=raw),
+    )
+
+
+def test_poisson_invalid_targets():
+    loss = PoissonLoss()
+    with pytest.raises(ValueError, match="non-negative"):
+        loss.init_raw_prediction(np.array([1.0, -1.0]))
+    with pytest.raises(ValueError, match="non-negative"):
+        loss.per_sample_loss(np.array([np.nan]), np.zeros((1, 1)))
+    with pytest.raises(ValueError, match="positive"):
+        loss.init_raw_prediction(np.zeros(3))
+    with pytest.raises(ValueError, match="positive"):
+        loss.init_raw_prediction(np.array([0.0, 1.0]), [1.0, 0.0])
+
+
+def test_identity_inverse_link_returns_raw():
+    raw = np.ones((3, 1))
+    for loss in (SquaredError(), AbsoluteError(), HuberLoss(), QuantileLoss()):
+        assert loss.inverse_link(raw) is raw
+
+
+def test_get_loss_quantile_and_poisson():
+    assert isinstance(get_loss("quantile", classification=False), QuantileLoss)
+    assert get_loss("quantile", classification=False).alpha == 0.9
+    assert isinstance(get_loss("poisson", classification=False), PoissonLoss)
+    with pytest.raises(ValueError, match="regression loss"):
+        get_loss("poisson", classification=True)

@@ -29,7 +29,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import minimize_scalar
-from scipy.special import expit, log_softmax, logsumexp, softmax
+from scipy.special import expit, log_softmax, logsumexp, softmax, xlogy
 
 __all__ = [
     "AbsoluteError",
@@ -38,6 +38,8 @@ __all__ = [
     "HuberLoss",
     "LogLoss",
     "MultinomialLoss",
+    "PoissonLoss",
+    "QuantileLoss",
     "SquaredError",
     "get_loss",
 ]
@@ -441,6 +443,25 @@ class BaseLoss(ABC):
         with np.errstate(divide="ignore"):
             return np.log(self.predict_proba(raw))
 
+    def inverse_link(self, raw: ArrayLike) -> FloatArray:
+        """Map raw scores to predictions of ``y`` (regression losses).
+
+        The identity for every loss except those with a link function (:class:`PoissonLoss`
+        returns ``exp(raw)``). ``QNNBoostRegressor.predict`` and ``staged_predict`` apply it
+        to the boosted raw score.
+
+        Parameters
+        ----------
+        raw : array-like of shape (n_samples, n_outputs)
+            Raw predictions.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_outputs)
+            ``raw`` itself (not a copy) for the identity link.
+        """
+        return np.asarray(raw)
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
@@ -599,6 +620,148 @@ class AbsoluteError(BaseLoss):
         ratio = (y_arr[mask] - raw_arr[mask, 0]) / dk[mask]
         step = _weighted_quantile(ratio, ww[mask], 0.5)
         return np.array([_guard_step(self, y_arr, raw_arr, d, w, step)])
+
+
+class QuantileLoss(BaseLoss):
+    """Pinball (quantile) loss for the ``alpha``-quantile of ``y``.
+
+    The per-sample loss is ``alpha * (y - raw)`` for ``y >= raw`` and
+    ``(1 - alpha) * (raw - y)`` otherwise; ``alpha = 0.5`` is half the absolute error. The
+    negative gradient is ``alpha`` where ``y > raw``, ``alpha - 1`` where ``y < raw`` and 0 at a
+    tie, the initial prediction is the weighted ``alpha``-quantile of ``y`` (inverted-CDF rule),
+    and :meth:`line_search` is exact. Along a direction ``d`` the loss is piecewise linear and
+    convex in the step ``t``; a sample with ``d_i > 0`` contributes ``|d_i|`` times the pinball
+    loss at level ``alpha`` of ``r_i / d_i - t``, one with ``d_i < 0`` the same at level
+    ``1 - alpha``, so the minimiser is a weighted quantile of ``r_i / d_i`` with weights
+    ``w_i |d_i|`` and sample-dependent levels. It is found by sorting, without iteration.
+
+    Parameters
+    ----------
+    alpha : float in (0, 1), default=0.9
+        Quantile level. The string ``loss="quantile"`` of the regressor uses the default,
+        like scikit-learn; pass ``QuantileLoss(alpha=...)`` for other levels.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from qascade.losses import QuantileLoss
+    >>> QuantileLoss(alpha=0.5).init_raw_prediction(np.array([0.0, 1.0, 10.0]))
+    array([1.])
+    """
+
+    name = "quantile"
+
+    def __init__(self, alpha: float = 0.9) -> None:
+        if not (isinstance(alpha, int | float) and 0.0 < float(alpha) < 1.0):
+            raise ValueError(f"alpha must be a float in (0, 1); got {alpha!r}.")
+        self.alpha = float(alpha)
+
+    def __repr__(self) -> str:
+        return f"QuantileLoss(alpha={self.alpha!r})"
+
+    def per_sample_loss(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        y_arr = _as_1d(y)
+        r = y_arr - _as_raw(raw, y_arr.size, 1)[:, 0]
+        return np.where(r >= 0, self.alpha * r, (self.alpha - 1.0) * r)
+
+    def gradient(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        y_arr = _as_1d(y)
+        r = y_arr[:, None] - _as_raw(raw, y_arr.size, 1)
+        return np.where(r > 0, -self.alpha, np.where(r < 0, 1.0 - self.alpha, 0.0))
+
+    def init_raw_prediction(  # noqa: D102
+        self, y: ArrayLike, sample_weight: ArrayLike | None = None
+    ) -> FloatArray:
+        y_arr = _as_1d(y)
+        w = _as_weights(sample_weight, y_arr.size)
+        return np.array([_weighted_quantile(y_arr, w, self.alpha)])
+
+    def line_search(  # noqa: D102
+        self,
+        y: ArrayLike,
+        raw: ArrayLike,
+        direction: ArrayLike,
+        sample_weight: ArrayLike | None = None,
+    ) -> FloatArray:
+        y_arr, raw_arr, d, w = self._line_search_inputs(y, raw, direction, sample_weight)
+        dk = d[:, 0]
+        ww = w * np.abs(dk)
+        mask = ww > 0
+        if not np.any(mask):
+            return np.zeros(1)
+        ratio = (y_arr[mask] - raw_arr[mask, 0]) / dk[mask]
+        level = np.where(dk[mask] > 0, self.alpha, 1.0 - self.alpha)
+        wm = ww[mask]
+        order = np.argsort(ratio, kind="stable")
+        cum = np.cumsum(wm[order])
+        # The slope of the loss in t is -sum(level * w) before the smallest ratio and grows by
+        # the weight at every ratio passed; the minimiser is the first ratio with slope >= 0.
+        idx = int(np.searchsorted(cum, float(np.dot(level, wm)), side="left"))
+        step = float(ratio[order][min(idx, ratio.size - 1)])
+        return np.array([_guard_step(self, y_arr, raw_arr, d, w, step)])
+
+
+class PoissonLoss(BaseLoss):
+    """Half Poisson deviance with a log link, for non-negative counts or rates.
+
+    The raw score is ``F = log(mu)`` and the prediction is ``mu = exp(F)`` (see
+    :meth:`inverse_link`). The per-sample loss is the half Poisson deviance
+    ``y * log(y / mu) - y + mu`` (with ``0 * log 0 = 0``), as in scikit-learn's
+    ``HistGradientBoostingRegressor(loss="poisson")``; the negative gradient is ``y - mu``, the
+    hessian ``mu`` and the initial raw prediction is ``log`` of the weighted mean of ``y``.
+    :meth:`line_search` is the generic safeguarded Newton search.
+
+    ``y`` must be finite and non-negative, and the weighted sum of ``y`` must be positive for
+    :meth:`init_raw_prediction`; otherwise a ``ValueError`` is raised.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from qascade.losses import PoissonLoss
+    >>> loss = PoissonLoss()
+    >>> float(np.exp(loss.init_raw_prediction(np.array([1.0, 2.0, 3.0]))[0]))
+    2.0
+    """
+
+    name = "poisson"
+
+    @staticmethod
+    def _check_y(y: FloatArray) -> None:
+        if not np.all(np.isfinite(y)) or np.any(y < 0):
+            raise ValueError("PoissonLoss needs finite, non-negative y.")
+
+    def inverse_link(self, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        with np.errstate(over="ignore"):
+            return np.asarray(np.exp(np.asarray(raw, dtype=np.float64)))
+
+    def per_sample_loss(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        y_arr = _as_1d(y)
+        self._check_y(y_arr)
+        f = _as_raw(raw, y_arr.size, 1)[:, 0]
+        with np.errstate(over="ignore"):
+            return np.asarray(xlogy(y_arr, y_arr) - y_arr * f - y_arr + np.exp(f))
+
+    def gradient(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        y_arr = _as_1d(y)
+        self._check_y(y_arr)
+        with np.errstate(over="ignore"):
+            return np.asarray(np.exp(_as_raw(raw, y_arr.size, 1)) - y_arr[:, None])
+
+    def hessian(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
+        y_arr = _as_1d(y)
+        with np.errstate(over="ignore"):
+            return np.asarray(np.exp(_as_raw(raw, y_arr.size, 1)))
+
+    def init_raw_prediction(  # noqa: D102
+        self, y: ArrayLike, sample_weight: ArrayLike | None = None
+    ) -> FloatArray:
+        y_arr = _as_1d(y)
+        self._check_y(y_arr)
+        w = _as_weights(sample_weight, y_arr.size)
+        mean = _weighted_mean(y_arr, w)
+        if not mean > 0:
+            raise ValueError("PoissonLoss needs a positive (weighted) sum of y.")
+        return np.array([math.log(mean)])
 
 
 class HuberLoss(BaseLoss):
@@ -1040,6 +1203,8 @@ _REGRESSION_LOSSES: dict[str, type[BaseLoss]] = {
     "squared_error": SquaredError,
     "absolute_error": AbsoluteError,
     "huber": HuberLoss,
+    "quantile": QuantileLoss,
+    "poisson": PoissonLoss,
 }
 _CLASSIFICATION_LOSSES = ("log_loss",)
 
@@ -1055,7 +1220,8 @@ def get_loss(
     Parameters
     ----------
     name_or_instance : str or BaseLoss
-        ``"squared_error"``, ``"absolute_error"``, ``"huber"`` (regression) or ``"log_loss"``
+        ``"squared_error"``, ``"absolute_error"``, ``"huber"``, ``"quantile"`` (``alpha=0.9``),
+        ``"poisson"`` (regression) or ``"log_loss"``
         (classification), or a loss instance. An instance is deep-copied, so fitting never
         mutates the caller's object.
     classification : bool

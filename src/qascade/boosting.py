@@ -48,6 +48,7 @@ from sklearn.utils._param_validation import (
     RealNotInt,
     StrOptions,
 )
+from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     _check_sample_weight,
@@ -113,6 +114,9 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     is ``n_estimators_``, as in scikit-learn's ``GradientBoostingRegressor``. The excusal goes
     when the parameter is removed in 1.0.
 
+    ``check_class_weight_classifiers`` (classifier with an explicit ``weak_learner`` only)
+    sets ``max_iter``, which cannot be combined with ``weak_learner`` while it is deprecated.
+
     ``check_sample_weight_equivalence_on_dense_data`` is excused for both boosters when the
     weak learner is a decision tree. Pseudo-residuals are not integers, so the weighted and
     the repeated fit accumulate the tree's split criterion with different rounding, and
@@ -144,6 +148,11 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
             "then disagree on rows that were not in the fit."
         )
         failed["check_sample_weight_equivalence_on_dense_data"] = reason
+    if hasattr(estimator, "class_weight") and getattr(estimator, "weak_learner", None) is not None:
+        failed["check_class_weight_classifiers"] = (
+            "the check sets max_iter, a deprecated forwarding parameter that cannot be "
+            "combined with weak_learner; class_weight is tested directly in test_boosting.py."
+        )
     return failed
 
 
@@ -290,7 +299,10 @@ class _BaseQNNBoost(BaseEstimator):
     _training_executions: int
     _parameter_constraints: ClassVar[dict[str, Any]] = {
         **_COMMON_CONSTRAINTS,
-        "loss": [StrOptions({"squared_error", "absolute_error", "huber"}), BaseLoss],
+        "loss": [
+            StrOptions({"squared_error", "absolute_error", "huber", "quantile", "poisson"}),
+            BaseLoss,
+        ],
     }
 
     def __init__(
@@ -372,6 +384,14 @@ class _BaseQNNBoost(BaseEstimator):
 
     def _make_loss(self) -> BaseLoss:
         raise NotImplementedError  # each booster builds its own loss
+
+    def _apply_class_weight(self, y: NDArray[Any], sample_weight: FloatArray) -> FloatArray:
+        """Return the sample weights used for training (class weights go here)."""
+        return sample_weight
+
+    def _encode_val_targets(self, y: NDArray[Any]) -> FloatArray:
+        """Validate the targets of a user-supplied validation set and return them as floats."""
+        return np.asarray(y, dtype=np.float64)
 
     # ------------------------------------------------------------------ learners
 
@@ -518,6 +538,10 @@ class _BaseQNNBoost(BaseEstimator):
         y: ArrayLike,
         sample_weight: ArrayLike | None = None,
         monitor: Callable[[int, Any, dict[str, Any]], Any] | None = None,
+        *,
+        X_val: ArrayLike | None = None,
+        y_val: ArrayLike | None = None,
+        sample_weight_val: ArrayLike | None = None,
     ) -> Self:
         """Fit the boosted ensemble.
 
@@ -546,6 +570,24 @@ class _BaseQNNBoost(BaseEstimator):
             This follows scikit-learn's ``GradientBoostingRegressor.fit(monitor=...)``, except
             that it passes this documented dict instead of ``locals()``. Do not change the
             model from inside ``monitor``.
+        X_val : array-like of shape (n_val, n_features), default=None
+            Validation inputs for early stopping, as in scikit-learn's
+            ``HistGradientBoosting*.fit``. Must be given together with ``y_val`` and needs
+            early stopping (``n_iter_no_change`` not ``None``), otherwise a ``ValueError`` is
+            raised. When given, no internal split is made: all of ``X`` is used for training and
+            ``validation_fraction`` is ignored. It gets the same feature checks as ``X``.
+        y_val : array-like of shape (n_val,), default=None
+            Validation targets. For the classifier every label must be one of ``classes_``.
+        sample_weight_val : array-like of shape (n_val,), default=None
+            Non-negative validation weights; ``None`` gives unit weights. Only allowed together
+            with ``X_val`` and ``y_val``. ``class_weight`` is not applied to a user-supplied
+            validation set (scikit-learn does the same); fold it into ``sample_weight_val`` if
+            wanted.
+
+            With ``warm_start=True`` the validation scores of the stages fitted earlier are
+            recomputed on the validation set of the current call (the internal split, or the
+            one passed), and the early-stopping counter is replayed on those scores, so
+            ``validation_score_`` always refers to the data of the latest ``fit`` call.
 
         Returns
         -------
@@ -565,6 +607,33 @@ class _BaseQNNBoost(BaseEstimator):
         )
         sw = _check_sample_weight(sample_weight, X_arr, dtype=np.float64, ensure_non_negative=True)
         y_enc = self._encode_targets(y_arr, sw, warm)
+        sw = self._apply_class_weight(y_arr, sw)
+        early = self.n_iter_no_change is not None
+        user_val = X_val is not None or y_val is not None
+        if user_val:
+            if y_val is None:
+                raise ValueError("X_val is provided, but y_val was not provided.")
+            if X_val is None:
+                raise ValueError("y_val is provided, but X_val was not provided.")
+            if not early:
+                raise ValueError(
+                    "X_val and y_val are passed to fit while early stopping is off. Set "
+                    "n_iter_no_change to an integer to use them."
+                )
+            X_val_arr, y_val_arr = validate_data(
+                self,
+                X_val,
+                y_val,
+                reset=False,
+                dtype=np.float64,
+                y_numeric=not self._classification,
+            )
+            y_val_enc = self._encode_val_targets(y_val_arr)
+            sw_val = _check_sample_weight(
+                sample_weight_val, X_val_arr, dtype=np.float64, ensure_non_negative=True
+            )
+        elif sample_weight_val is not None:
+            raise ValueError("sample_weight_val is given without X_val and y_val.")
 
         if warm:
             if self.n_estimators < self.n_estimators_:
@@ -578,14 +647,18 @@ class _BaseQNNBoost(BaseEstimator):
             loss = self._make_loss()
             self._seed_entropy = self._draw_entropy()
 
-        train_idx, val_idx = self._split(X_arr.shape[0], y_enc)
-        X_tr, y_tr, sw_tr = X_arr[train_idx], y_enc[train_idx], sw[train_idx]
-        X_va, y_va, sw_va = X_arr[val_idx], y_enc[val_idx], sw[val_idx]
-        early = self.n_iter_no_change is not None
+        if user_val:
+            X_tr, y_tr, sw_tr = X_arr, y_enc, sw
+            X_va, y_va, sw_va = X_val_arr, y_val_enc, sw_val
+        else:
+            train_idx, val_idx = self._split(X_arr.shape[0], y_enc)
+            X_tr, y_tr, sw_tr = X_arr[train_idx], y_enc[train_idx], sw[train_idx]
+            X_va, y_va, sw_va = X_arr[val_idx], y_enc[val_idx], sw[val_idx]
         if not sw_tr.sum() > 0 or (early and not sw_va.sum() > 0):
             raise ValueError(
                 "The training or validation part of the data has zero total sample weight; "
-                "use larger sample weights, more data or a different validation_fraction."
+                "use larger sample weights, more data or a different validation_fraction "
+                "(or a different validation set)."
             )
 
         if self.weak_learner is None:
@@ -1070,9 +1143,13 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
 
     Parameters
     ----------
-    loss : {"squared_error", "absolute_error", "huber"} or BaseLoss, default="squared_error"
-        Loss to minimise; see :mod:`qascade.losses`. ``"squared_error"`` is the half squared
-        error, as in scikit-learn.
+    loss : str or BaseLoss, default="squared_error"
+        Loss to minimise; see :mod:`qascade.losses`. One of ``"squared_error"`` (the half
+        squared error, as in scikit-learn), ``"absolute_error"``, ``"huber"``, ``"quantile"``
+        (the pinball loss at ``alpha=0.9``; use ``QuantileLoss(alpha=...)`` for other levels)
+        or ``"poisson"`` (the half Poisson deviance with a log link: ``y`` must be
+        non-negative with a positive sum, and ``predict`` returns ``exp`` of the boosted raw
+        score, which is always positive).
     n_estimators : int, default=20
         Maximum number of boosting stages.
     learning_rate : float, default=0.3
@@ -1276,7 +1353,8 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
         -------
         ndarray of shape (n_samples,)
         """
-        return self._raw_predict(X)[:, 0]
+        raw = self._raw_predict(X)  # checks that the model is fitted before using loss_
+        return self.loss_.inverse_link(raw)[:, 0]
 
     def staged_predict(self, X: ArrayLike) -> Iterator[FloatArray]:
         """Predict after each stage.
@@ -1292,7 +1370,7 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
             Exactly ``n_estimators_`` arrays; the last equals :meth:`predict`.
         """
         for raw in self._staged_raw_predict(X):
-            yield raw[:, 0]
+            yield self.loss_.inverse_link(raw)[:, 0]
 
 
 class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
@@ -1307,6 +1385,15 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     loss : "log_loss" or BaseLoss, default="log_loss"
         ``"log_loss"`` picks the binary or multinomial loss from the number of classes. A
         :class:`~qascade.losses.BaseLoss` instance must be a classification loss.
+    class_weight : dict, "balanced" or None, default=None
+        Weights associated with the classes, as in scikit-learn
+        (:func:`sklearn.utils.class_weight.compute_sample_weight`): ``None`` gives every class
+        weight 1, ``"balanced"`` uses ``n_samples / (n_classes * bincount(y))`` and a dict maps
+        class labels to weights. They are computed from the labels of ``y`` and multiplied into
+        ``sample_weight`` before anything else, so they enter the initial prediction, the weak
+        learner fits, the line search, the training loss and the early-stopping validation
+        loss of the internal split, as in ``HistGradientBoostingClassifier``. They are not
+        applied to a validation set passed to ``fit``.
     n_estimators : int, default=20
         Maximum number of boosting stages.
     learning_rate : float, default=0.3
@@ -1493,12 +1580,14 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     _parameter_constraints: ClassVar[dict[str, Any]] = {
         **_COMMON_CONSTRAINTS,
         "loss": [StrOptions({"log_loss"}), BaseLoss],
+        "class_weight": [dict, StrOptions({"balanced"}), None],
     }
 
     def __init__(
         self,
         *,
         loss: str | BaseLoss = "log_loss",
+        class_weight: dict[Any, float] | str | None = None,
         n_estimators: int = 20,
         learning_rate: float = 0.3,
         subsample: float = 1.0,
@@ -1557,6 +1646,7 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
             random_state=random_state,
             verbose=verbose,
         )
+        self.class_weight = class_weight
 
     def __sklearn_tags__(self) -> Any:
         tags = super().__sklearn_tags__()
@@ -1584,6 +1674,22 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
 
     def _make_loss(self) -> BaseLoss:
         return get_loss(self.loss, classification=True, n_classes=int(self.classes_.size))
+
+    def _apply_class_weight(self, y: NDArray[Any], sample_weight: FloatArray) -> FloatArray:
+        if self.class_weight is None:
+            return sample_weight
+        weights = compute_sample_weight(self.class_weight, y)
+        return np.asarray(sample_weight * weights, dtype=np.float64)
+
+    def _encode_val_targets(self, y: NDArray[Any]) -> FloatArray:
+        check_classification_targets(y)
+        unseen = np.setdiff1d(np.unique(y), self.classes_)
+        if unseen.size:
+            raise ValueError(
+                f"y_val contains labels {unseen.tolist()} that are not among the classes of the "
+                f"training data ({self.classes_.tolist()})."
+            )
+        return np.searchsorted(self.classes_, y).astype(np.float64)
 
     def _labels_from_proba(self, proba: FloatArray) -> NDArray[Any]:
         return np.asarray(self.classes_[np.argmax(proba, axis=1)])
