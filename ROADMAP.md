@@ -185,7 +185,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
 
 ## 0.5: other frameworks
 
-- **PennyLane and Cirq engines** behind the existing `ExpectationEngine` interface. They give
+- **Done. PennyLane and Cirq engines** behind the existing `ExpectationEngine` interface:
+  `PennyLaneEngine` and `CirqEngine`. They give
   access to those frameworks' simulators, such as Lightning and qsim, and to their devices.
   - Circuits are converted at the engine boundary, so the QCNN builder and the boosters do not
     change.

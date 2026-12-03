@@ -58,9 +58,13 @@ walks through it. Never put an API token in code you share.
 
 ## Can I use PennyLane, Cirq or another framework?
 
-Not yet. Qascade runs on Qiskit V2 primitives and its built-in simulator. PennyLane and Cirq
-engines and circuits are planned (see the [roadmap](roadmap.md), version 0.5), but they are not
-part of the package today.
+Yes, as execution engines. Install `qascade[pennylane]` or `qascade[cirq]` and pass
+`estimator=PennyLaneEngine(qml.device("default.qubit"))` or `estimator=CirqEngine()` to a
+learner. Qascade still builds the circuits in Qiskit and converts them at the engine boundary,
+so the boosters and circuit builders do not change, and circuit-execution counts are the same as
+with the other engines. See [PennyLane and Cirq
+engines](user-guide.md#pennylane-and-cirq-engines). Writing the circuit itself in PennyLane or
+Cirq is planned (see the [roadmap](roadmap.md), version 0.5).
 
 ## Can I save a model and load it in a newer version?
 
