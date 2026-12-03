@@ -115,8 +115,9 @@ Hardware:
 - **Done. Batching and sessions.** `max_batch_size` (PUB chunking) is set on the
   `PrimitiveEngine` passed as `estimator`; the user guide covers IBM Runtime sessions and
   batch mode.
-- **In progress. A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
-  before a stage starts.
+- **Done. A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not
+  only before a stage starts. Costs are previewed before each call, so `n_circuit_executions_`
+  never exceeds the budget with Qascade learners.
 - **Done. End-to-end tests** of learners and boosters on Aer noise models, fake IBM backends
   and IBM Runtime local mode. Before, these backends were tested at engine level only.
 - **Done. Profile the Estimator-primitive path.** Its parameter-shift gradients cost two

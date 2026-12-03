@@ -975,6 +975,16 @@ class _BaseQNNBoost(BaseEstimator):
             if history is not None:
                 weights = list(history[n_keep - 1])
         commit(n_keep, weights)
+        # A zero budget deliberately asks for the initial estimate only; a positive one that
+        # cannot pay for a stage is most likely a mistake.
+        if n_keep == 0 and self.max_circuit_executions:
+            warnings.warn(
+                f"max_circuit_executions={self.max_circuit_executions} cannot pay for one stage, "
+                "so the model has no stages and predicts the initial estimate. Raise the budget "
+                "or use fewer rows.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     def _corrective_objective(
         self,

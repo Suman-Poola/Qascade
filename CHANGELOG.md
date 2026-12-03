@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter themselves (a cap on one `fit`, readout included, with `budget_exhausted_`), and
   the boosters split the remaining budget between the learners of each stage, so
   `n_circuit_executions_` never exceeds it. Other weak learners are still checked only between
-  stages. `CompiledCircuit.execution_cost` previews the executions a call would add.
-
+  stages. `CompiledCircuit.execution_cost` previews the executions a call would add. A
+  positive budget too small for one stage now warns instead of silently giving a model with no
+  stages.
 - Transpiled circuits are cached, so boosting stages and refits that use the same pass manager
   transpile once (a 3-stage fit on a fake 5-qubit device transpiles once instead of three
   times). The cache holds 32 circuits; `qascade.execution.clear_transpile_cache()`

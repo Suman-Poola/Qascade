@@ -84,6 +84,7 @@ def _learner(**kwargs):
     return QNNRegressor(n_qubits=2, random_state=0, **kwargs)
 
 
+@pytest.mark.filterwarnings("ignore:COBYLA. Invalid MAXFUN:UserWarning")
 @pytest.mark.parametrize("optimizer", OPTIMIZERS)
 def test_learner_budget_is_hard(optimizer):
     X, y = _data()
@@ -100,6 +101,7 @@ def test_learner_budget_is_hard(optimizer):
         assert np.all(np.isfinite(limited.predict(X)))
 
 
+@pytest.mark.filterwarnings("ignore:COBYLA. Invalid MAXFUN:UserWarning")
 @pytest.mark.parametrize("optimizer", OPTIMIZERS)
 def test_learner_large_budget_changes_nothing(optimizer):
     X, y = _data()
@@ -221,6 +223,7 @@ def test_regressor_budget_is_hard(extra):
     [{}, {"n_iter_no_change": 2}, {"n_jobs": 2}, {"subsample": 0.6, "n_jobs": 2}],
     ids=["plain", "early", "jobs", "subsample-jobs"],
 )
+@pytest.mark.filterwarnings("ignore:max_circuit_executions=.*cannot pay:UserWarning")
 def test_classifier_budget_is_hard(extra):
     X, y = _class_data()
     total = _classifier(None, **extra).fit(X, y).n_circuit_executions_
@@ -245,7 +248,8 @@ def test_budget_actually_stops_inside_a_stage():
 
 def test_stage_not_started_when_minimum_is_unaffordable():
     X, y = _data(30)
-    model = _regressor(10).fit(X, y)
+    with pytest.warns(UserWarning, match="cannot pay for one stage"):
+        model = _regressor(10).fit(X, y)
     assert model.n_estimators_ == 0
     assert model.n_circuit_executions_ == 0
 
