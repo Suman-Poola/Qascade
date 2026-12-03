@@ -8,9 +8,11 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from qiskit.circuit import ParameterExpression, ParameterVector
+from qiskit.circuit import Parameter, ParameterExpression, ParameterVector, QuantumCircuit
 from qiskit.primitives import BaseEstimatorV2, StatevectorEstimator
+from qiskit.quantum_info import SparsePauliOp
 
+from qascade._typing import PassManagerLike
 from qascade.execution._analysis import (
     ROTATION_GATES,
     CircuitAnalysis,
@@ -72,9 +74,9 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
     def __init__(
         self,
         engine: PrimitiveEngine,
-        circuit: Any,
-        observable: Any,
-        parameters: Sequence[Any] | None,
+        circuit: QuantumCircuit,
+        observable: SparsePauliOp,
+        parameters: Sequence[Parameter] | None,
     ) -> None:
         analysis = analyze_circuit(circuit, parameters)
         super().__init__(analysis.parameters, analysis.shift_counts)
@@ -242,9 +244,9 @@ class PrimitiveEngine(ExpectationEngine):
 
     def __init__(
         self,
-        estimator: Any,
+        estimator: BaseEstimatorV2,
         *,
-        pass_manager: Any = None,
+        pass_manager: PassManagerLike | None = None,
         precision: float | None = None,
         max_batch_size: int | None = None,
     ) -> None:
@@ -283,9 +285,9 @@ class PrimitiveEngine(ExpectationEngine):
 
     def compile(
         self,
-        circuit: Any,
-        observable: Any,
-        parameters: Sequence[Any] | None = None,
+        circuit: QuantumCircuit,
+        observable: SparsePauliOp,
+        parameters: Sequence[Parameter] | None = None,
     ) -> PrimitiveCompiledCircuit:
         """Prepare a circuit and an observable for repeated evaluation.
 

@@ -10,10 +10,9 @@ Both count resources in the same hardware-equivalent unit (:class:`ResourceUsage
 
 from __future__ import annotations
 
-from typing import Any
-
 from qiskit.primitives import BaseEstimatorV2
 
+from qascade._typing import PassManagerLike
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, ResourceUsage
 from qascade.execution._primitive import PrimitiveEngine
 from qascade.execution._statevector import StatevectorEngine
@@ -29,7 +28,9 @@ __all__ = [
 
 
 def resolve_engine(
-    estimator: Any, pass_manager: Any = None, precision: float | None = None
+    estimator: BaseEstimatorV2 | ExpectationEngine | None,
+    pass_manager: PassManagerLike | None = None,
+    precision: float | None = None,
 ) -> ExpectationEngine:
     """Turn a user's ``estimator`` argument into an execution engine.
 

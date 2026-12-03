@@ -7,12 +7,16 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from qascade.exceptions import NotSupportedError
+
+if TYPE_CHECKING:  # annotation-only imports
+    from qiskit.circuit import Parameter, QuantumCircuit
+    from qiskit.quantum_info import SparsePauliOp
 
 __all__ = ["CompiledCircuit", "ExpectationEngine", "ResourceUsage"]
 
@@ -121,8 +125,8 @@ class CompiledCircuit(ABC):
         Running total of the resources this object has consumed.
     """
 
-    def __init__(self, parameters: tuple[Any, ...], shift_counts: NDArray[np.int64]) -> None:
-        self.parameters: tuple[Any, ...] = tuple(parameters)
+    def __init__(self, parameters: tuple[Parameter, ...], shift_counts: NDArray[np.int64]) -> None:
+        self.parameters: tuple[Parameter, ...] = tuple(parameters)
         self.usage = ResourceUsage()
         self._shift_counts = np.asarray(shift_counts, dtype=np.int64)
         if self._shift_counts.shape != (len(self.parameters),):
@@ -300,9 +304,9 @@ class ExpectationEngine(ABC):
     @abstractmethod
     def compile(
         self,
-        circuit: Any,
-        observable: Any,
-        parameters: Sequence[Any] | None = None,
+        circuit: QuantumCircuit,
+        observable: SparsePauliOp,
+        parameters: Sequence[Parameter] | None = None,
     ) -> CompiledCircuit:
         """Prepare a circuit and an observable for repeated evaluation.
 

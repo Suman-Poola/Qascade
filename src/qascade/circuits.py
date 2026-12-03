@@ -251,7 +251,9 @@ def angle_feature_map(
 # --------------------------------------------------------------------------------------------
 
 
-def conv_block(circuit: QuantumCircuit, params: Iterable[Any], a: int, b: int) -> QuantumCircuit:
+def conv_block(
+    circuit: QuantumCircuit, params: Iterable[ParameterExpression | float], a: int, b: int
+) -> QuantumCircuit:
     """Append the three-parameter two-qubit convolution block to ``circuit`` in place.
 
     The gate sequence is ``rz(-pi/2, b); cx(b, a); rz(t0, a); ry(t1, b); cx(a, b);
@@ -292,7 +294,7 @@ def conv_block(circuit: QuantumCircuit, params: Iterable[Any], a: int, b: int) -
 
 
 def pool_block(
-    circuit: QuantumCircuit, params: Iterable[Any], source: int, sink: int
+    circuit: QuantumCircuit, params: Iterable[ParameterExpression | float], source: int, sink: int
 ) -> QuantumCircuit:
     """Append the two-parameter pooling block to ``circuit`` in place.
 

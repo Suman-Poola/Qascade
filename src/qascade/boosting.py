@@ -30,7 +30,8 @@ from collections.abc import Callable, Iterator, Sequence
 from functools import reduce
 from numbers import Integral, Real
 from operator import add
-from typing import Any, ClassVar, TypeVar, cast
+from os import PathLike
+from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar, cast
 
 import numpy as np
 from joblib import Parallel, delayed
@@ -55,6 +56,13 @@ from sklearn.utils.validation import (
 )
 
 from qascade.losses import BaseLoss, SquaredError, get_loss
+
+if TYPE_CHECKING:  # annotation-only imports: they would load Qiskit with this module
+    from qiskit.primitives import BaseEstimatorV2
+
+    from qascade._typing import PassManagerLike, WeakLearnerLike
+    from qascade.execution import ExpectationEngine, ResourceUsage
+    from qascade.optimizers import BaseOptimizer
 
 __all__ = ["QNNBoostClassifier", "QNNBoostRegressor", "expected_failed_checks"]
 
@@ -251,7 +259,7 @@ class _BaseQNNBoost(BaseEstimator):
     # ``hasattr`` and ``check_is_fitted`` behave as usual).
     loss_: BaseLoss
     n_estimators_: int
-    estimators_: list[list[Any]]
+    estimators_: list[list[WeakLearnerLike]]
     estimator_features_: list[list[IntArray]]
     estimator_weights_: FloatArray
     estimator_weights_history_: list[FloatArray] | None
@@ -259,7 +267,7 @@ class _BaseQNNBoost(BaseEstimator):
     train_score_: FloatArray
     validation_score_: FloatArray | None
     oob_improvement_: FloatArray | None
-    usage_: Any
+    usage_: ResourceUsage | None
     n_circuit_executions_: int
     n_features_in_: int
     classes_: NDArray[Any]
@@ -279,18 +287,18 @@ class _BaseQNNBoost(BaseEstimator):
         learning_rate: float = 0.3,
         subsample: float = 1.0,
         max_features: int | float | str | None = None,
-        weak_learner: Any = None,
-        n_qubits: Any = _DEPRECATED,
-        depth: Any = _DEPRECATED,
-        conv_reps: Any = _DEPRECATED,
-        share_weights: Any = _DEPRECATED,
-        feature_map: Any = _DEPRECATED,
-        ansatz: Any = _DEPRECATED,
-        optimizer: Any = _DEPRECATED,
-        max_iter: Any = _DEPRECATED,
-        estimator: Any = _DEPRECATED,
-        pass_manager: Any = _DEPRECATED,
-        precision: Any = _DEPRECATED,
+        weak_learner: WeakLearnerLike | None = None,
+        n_qubits: int | str = _DEPRECATED,
+        depth: int | str = _DEPRECATED,
+        conv_reps: int | str = _DEPRECATED,
+        share_weights: bool | str = _DEPRECATED,
+        feature_map: str | Callable[..., Any] = _DEPRECATED,
+        ansatz: str | Callable[..., Any] = _DEPRECATED,
+        optimizer: str | BaseOptimizer = _DEPRECATED,
+        max_iter: int | str = _DEPRECATED,
+        estimator: BaseEstimatorV2 | ExpectationEngine | str | None = _DEPRECATED,
+        pass_manager: PassManagerLike | str | None = _DEPRECATED,
+        precision: float | str | None = _DEPRECATED,
         line_search: bool = True,
         corrective: bool = False,
         corrective_l2: float = 1e-6,
@@ -300,7 +308,7 @@ class _BaseQNNBoost(BaseEstimator):
         max_circuit_executions: int | None = None,
         warm_start: bool = False,
         n_jobs: int | None = None,
-        random_state: Any = None,
+        random_state: int | np.random.RandomState | None = None,
         verbose: int = 0,
     ) -> None:
         self.loss = loss
@@ -452,7 +460,7 @@ class _BaseQNNBoost(BaseEstimator):
         return [np.column_stack(preds[j * k_out : (j + 1) * k_out]) for j in range(n_stages)]
 
     def _draw_entropy(self) -> int:
-        rs = self.random_state
+        rs: Any = self.random_state
         if rs is None:
             return int(cast(int, np.random.SeedSequence().entropy))
         if isinstance(rs, Integral):
@@ -490,7 +498,7 @@ class _BaseQNNBoost(BaseEstimator):
     # ------------------------------------------------------------------ fit
 
     @_fit_context_typed
-    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Any:
+    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Self:
         """Fit the boosted ensemble.
 
         Parameters
@@ -775,10 +783,10 @@ class _BaseQNNBoost(BaseEstimator):
         self._training_executions = spent_in_fit()
         self.n_circuit_executions_ = self._training_executions
         usages = [
-            est.usage_
+            usage
             for stage in self.estimators_
             for est in stage
-            if getattr(est, "usage_", None) is not None
+            if (usage := getattr(est, "usage_", None)) is not None
         ]
         self.usage_ = reduce(add, usages[1:], copy.deepcopy(usages[0])) if usages else None
 
@@ -898,7 +906,11 @@ class _BaseQNNBoost(BaseEstimator):
         total = importances.sum()
         return importances / total if total > 0 else importances
 
-    def attach(self, estimator: Any = None, pass_manager: Any = None) -> Any:
+    def attach(
+        self,
+        estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+        pass_manager: PassManagerLike | None = None,
+    ) -> Self:
         """Attach an execution backend to every fitted circuit learner, e.g. after loading.
 
         Pickling drops the learners' ``estimator`` and ``pass_manager`` (a backend connection
@@ -949,7 +961,7 @@ class _BaseQNNBoost(BaseEstimator):
                     attach(estimator=estimator, pass_manager=pass_manager)
         return self
 
-    def save(self, path: Any) -> None:
+    def save(self, path: str | PathLike[str]) -> None:
         """Save the model with :func:`qascade.serialization.save_model`.
 
         Parameters
@@ -1403,18 +1415,18 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         learning_rate: float = 0.3,
         subsample: float = 1.0,
         max_features: int | float | str | None = None,
-        weak_learner: Any = None,
-        n_qubits: Any = _DEPRECATED,
-        depth: Any = _DEPRECATED,
-        conv_reps: Any = _DEPRECATED,
-        share_weights: Any = _DEPRECATED,
-        feature_map: Any = _DEPRECATED,
-        ansatz: Any = _DEPRECATED,
-        optimizer: Any = _DEPRECATED,
-        max_iter: Any = _DEPRECATED,
-        estimator: Any = _DEPRECATED,
-        pass_manager: Any = _DEPRECATED,
-        precision: Any = _DEPRECATED,
+        weak_learner: WeakLearnerLike | None = None,
+        n_qubits: int | str = _DEPRECATED,
+        depth: int | str = _DEPRECATED,
+        conv_reps: int | str = _DEPRECATED,
+        share_weights: bool | str = _DEPRECATED,
+        feature_map: str | Callable[..., Any] = _DEPRECATED,
+        ansatz: str | Callable[..., Any] = _DEPRECATED,
+        optimizer: str | BaseOptimizer = _DEPRECATED,
+        max_iter: int | str = _DEPRECATED,
+        estimator: BaseEstimatorV2 | ExpectationEngine | str | None = _DEPRECATED,
+        pass_manager: PassManagerLike | str | None = _DEPRECATED,
+        precision: float | str | None = _DEPRECATED,
         line_search: bool = True,
         corrective: bool = False,
         corrective_l2: float = 1e-6,
@@ -1424,7 +1436,7 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         max_circuit_executions: int | None = None,
         warm_start: bool = False,
         n_jobs: int | None = None,
-        random_state: Any = None,
+        random_state: int | np.random.RandomState | None = None,
         verbose: int = 0,
     ) -> None:
         super().__init__(

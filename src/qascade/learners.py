@@ -47,7 +47,7 @@ import copy
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from numbers import Integral, Real
-from typing import Any, ClassVar, TypeVar, cast
+from typing import Any, ClassVar, Self, TypeVar, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -63,9 +63,10 @@ from sklearn.utils.validation import (
     validate_data,
 )
 
+from qascade._typing import PassManagerLike
 from qascade.circuits import angle_feature_map, get_ansatz, get_feature_map, qcnn_ansatz
 from qascade.exceptions import NotSupportedError, QascadeError
-from qascade.execution import CompiledCircuit, ResourceUsage, resolve_engine
+from qascade.execution import CompiledCircuit, ExpectationEngine, ResourceUsage, resolve_engine
 from qascade.execution._base import _USAGE_LOCK
 from qascade.optimizers import BaseOptimizer, get_optimizer
 
@@ -238,8 +239,8 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     n_features_in_: int
     _input_offset: FloatArray
     _input_scale: FloatArray | None
-    _circuit: Any
-    _observable: Any
+    _circuit: QuantumCircuit
+    _observable: SparsePauliOp
     _parameters: tuple[Parameter, ...]
     _n_feature_parameters: int
 
@@ -248,18 +249,18 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     #: Set on unpickled models whose backend was dropped; cleared by :meth:`attach`.
     _backend_detached: bool = False
 
-    estimator: Any
-    pass_manager: Any
+    estimator: BaseEstimatorV2 | ExpectationEngine | None
+    pass_manager: PassManagerLike | None
     precision: float | None
     input_scaling: str | None
     clip_inputs: bool
     optimizer: str | BaseOptimizer
     max_iter: int
     learning_rate_init: float | None
-    learning_rate: Any
+    learning_rate: float | str
     batch_size: int | None
     initial_weights: ArrayLike | None
-    random_state: Any
+    random_state: int | np.random.RandomState | None
 
     _parameter_constraints: ClassVar[dict[str, Any]] = dict(_TRAINING_CONSTRAINTS)
 
@@ -267,7 +268,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
 
     def _build(
         self, n_features: int
-    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
         """Return ``(circuit, feature_parameters, weight_parameters, observable)``."""
         raise NotImplementedError
 
@@ -291,7 +292,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         tags.target_tags.single_output = True
         return tags
 
-    def __sklearn_clone__(self) -> Any:
+    def __sklearn_clone__(self) -> Self:
         """Clone the parameters, sharing ``estimator`` and ``pass_manager`` by reference."""
         params = self.get_params(deep=False)
         new_params = {
@@ -303,7 +304,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             new._metadata_request = copy.deepcopy(self._metadata_request)
         return new
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
         new = type(self).__new__(type(self))
         memo[id(self)] = new
         for name, value in self.__dict__.items():
@@ -335,7 +336,11 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             state["learning_rate"] = "deprecated"
         super().__setstate__(state)
 
-    def attach(self, estimator: Any = None, pass_manager: Any = None) -> Any:
+    def attach(
+        self,
+        estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+        pass_manager: PassManagerLike | None = None,
+    ) -> Self:
         """Attach an execution backend, for example after loading a pickled model.
 
         Pickling drops ``estimator`` and ``pass_manager`` (a backend connection cannot be
@@ -468,7 +473,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     # ------------------------------------------------------------------ fit / predict
 
     @_fit_context_typed
-    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Any:
+    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Self:
         """Train the circuit weights and the affine readout.
 
         Parameters
@@ -714,10 +719,10 @@ class CircuitRegressor(_BaseCircuitRegressor):
 
     def __init__(
         self,
-        circuit: Any,
+        circuit: QuantumCircuit,
         feature_parameters: Sequence[Parameter],
         weight_parameters: Sequence[Parameter],
-        observable: Any = None,
+        observable: SparsePauliOp | None = None,
         *,
         input_scaling: str | None = "minmax",
         clip_inputs: bool = False,
@@ -726,11 +731,11 @@ class CircuitRegressor(_BaseCircuitRegressor):
         learning_rate_init: float | None = None,
         batch_size: int | None = None,
         initial_weights: ArrayLike | None = None,
-        estimator: Any = None,
-        pass_manager: Any = None,
+        estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+        pass_manager: PassManagerLike | None = None,
         precision: float | None = None,
-        random_state: Any = None,
-        learning_rate: Any = "deprecated",
+        random_state: int | np.random.RandomState | None = None,
+        learning_rate: float | str = "deprecated",
     ) -> None:
         self.circuit = circuit
         self.feature_parameters = feature_parameters
@@ -756,7 +761,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
 
     def _build(
         self, n_features: int
-    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
         features = _check_parameters(self.feature_parameters, "feature_parameters")
         weights = _check_parameters(self.weight_parameters, "weight_parameters")
         if len(features) != n_features:
@@ -909,7 +914,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         share_weights: bool = True,
         feature_map: str | Callable[..., Any] = "angle",
         ansatz: str | Callable[..., Any] = "qcnn",
-        observable: Any = None,
+        observable: SparsePauliOp | None = None,
         input_scaling: str | None = "minmax",
         clip_inputs: bool = False,
         optimizer: str | BaseOptimizer = "adam",
@@ -917,11 +922,11 @@ class QNNRegressor(_BaseCircuitRegressor):
         learning_rate_init: float | None = None,
         batch_size: int | None = None,
         initial_weights: ArrayLike | None = None,
-        estimator: Any = None,
-        pass_manager: Any = None,
+        estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+        pass_manager: PassManagerLike | None = None,
         precision: float | None = None,
-        random_state: Any = None,
-        learning_rate: Any = "deprecated",
+        random_state: int | np.random.RandomState | None = None,
+        learning_rate: float | str = "deprecated",
     ) -> None:
         self.n_qubits = n_qubits
         self.depth = depth
@@ -952,7 +957,7 @@ class QNNRegressor(_BaseCircuitRegressor):
 
     def _build(
         self, n_features: int
-    ) -> tuple[Any, tuple[Parameter, ...], tuple[Parameter, ...], Any]:
+    ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
         n_qubits = int(self.n_qubits)
         make_map = get_feature_map(self.feature_map)
         if make_map is angle_feature_map and n_features > n_qubits:

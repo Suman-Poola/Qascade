@@ -27,12 +27,18 @@ import warnings
 import zipfile
 from importlib import metadata
 from os import PathLike
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import joblib
 
 from qascade._version import __version__
 from qascade.exceptions import QascadeError
+
+if TYPE_CHECKING:  # annotation-only imports: they would load Qiskit with this module
+    from qiskit.primitives import BaseEstimatorV2
+
+    from qascade._typing import PassManagerLike
+    from qascade.execution import ExpectationEngine
 
 __all__ = ["FORMAT_VERSION", "load_model", "save_model"]
 
@@ -135,8 +141,8 @@ def save_model(model: Any, path: str | PathLike[str]) -> None:
 def load_model(
     path: str | PathLike[str],
     *,
-    estimator: Any = None,
-    pass_manager: Any = None,
+    estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
+    pass_manager: PassManagerLike | None = None,
 ) -> Any:
     """Load a model written by :func:`save_model`.
 
