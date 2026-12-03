@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The API reference states what is public, the stability rules before and after 1.0, and
   what saved models promise across versions; `CONTRIBUTING.md` explains how to deprecate a
   parameter.
+- The built-in statevector simulator is faster. It simulates cache-sized batches of rows,
+  fuses permutation-and-phase gates above 6 qubits, and uses one angle for a weight that
+  every row shares. On the benchmark suite, gradients are about 3.5x faster at 8 and 10
+  qubits and up to 1.9x at 4 and 6; fits are 1.1–1.9x faster at 4 and 6 qubits. Values and
+  gradients agree with 0.1.0rc1 to about 1e-15; after training, predictions can differ in
+  the eighth decimal place.
+- The benchmark suite uses one weight vector for every row, as in training.
 
 ### Deprecated
 
