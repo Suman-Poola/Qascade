@@ -89,6 +89,7 @@ _BACKEND_PARAMS = ("estimator", "pass_manager")
 
 _TRAINING_CONSTRAINTS: dict[str, Any] = {
     "input_scaling": [None, StrOptions({"minmax"})],
+    "clip_inputs": ["boolean"],
     "optimizer": [str, BaseOptimizer],
     "max_iter": [Interval(Integral, 0, None, closed="left")],
     "learning_rate_init": [None, Interval(Real, 0.0, None, closed="neither")],
@@ -251,6 +252,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     pass_manager: Any
     precision: float | None
     input_scaling: str | None
+    clip_inputs: bool
     optimizer: str | BaseOptimizer
     max_iter: int
     learning_rate_init: float | None
@@ -323,6 +325,9 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Models saved by 0.1.0rc1 store ``learning_rate`` (default 0.1) and no
         # ``learning_rate_init``; migrate them so ``get_params`` and ``clone`` work.
+        if "clip_inputs" not in state:  # saved before ``clip_inputs`` existed
+            state = dict(state)
+            state["clip_inputs"] = False
         if "learning_rate_init" not in state:
             state = dict(state)
             old = state.get("learning_rate", 0.1)
@@ -425,10 +430,11 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             raise ValueError("initial_weights contains NaN or infinite values.")
         return weights
 
-    def _scale_inputs(self, X: FloatArray) -> FloatArray:
+    def _scale_inputs(self, X: FloatArray, clip: bool = False) -> FloatArray:
         if self._input_scale is None:
             return X
-        return (X - self._input_offset) * self._input_scale
+        angles = (X - self._input_offset) * self._input_scale
+        return np.clip(angles, 0.0, np.pi) if clip else angles
 
     def _get_compiled(self) -> CompiledCircuit:
         """Return the cached compiled circuit, recompiling after unpickling or deep copying."""
@@ -486,9 +492,11 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             If a gradient-based optimiser is used with a circuit or engine that cannot provide
             gradients (use ``optimizer="spsa"``), or the engine cannot run the circuit.
         ValueError
-            For invalid inputs, a feature count the circuit cannot encode, or invalid
-            ``initial_weights``.
+            For invalid inputs, ``clip_inputs=True`` without ``input_scaling="minmax"``, a
+            feature count the circuit cannot encode, or invalid ``initial_weights``.
         """
+        if self.clip_inputs and self.input_scaling is None:
+            raise ValueError('clip_inputs=True requires input_scaling="minmax".')
         X_arr, y_arr = validate_data(self, X, y, dtype=np.float64, y_numeric=True)
         sw = _check_sample_weight(sample_weight, X_arr, dtype=np.float64, ensure_non_negative=True)
         if not sw.sum() > 0:  # pragma: no cover - scikit-learn usually rejects this first
@@ -591,7 +599,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         """
         check_is_fitted(self)
         X_arr = validate_data(self, X, reset=False, dtype=np.float64)
-        outputs = self._outputs(self._scale_inputs(X_arr))
+        outputs = self._outputs(self._scale_inputs(X_arr, clip=self.clip_inputs))
         slope, intercept = self.readout_
         return np.asarray(slope * outputs + intercept, dtype=np.float64)
 
@@ -619,6 +627,13 @@ class CircuitRegressor(_BaseCircuitRegressor):
     input_scaling : {"minmax"} or None, default="minmax"
         ``"minmax"`` maps each feature to ``[0, pi]`` using the training rows (constant
         features map to 0); ``None`` passes the values through as angles.
+    clip_inputs : bool, default=False
+        Clip the scaled angles to ``[0, pi]`` at prediction time (like
+        ``MinMaxScaler(clip=True)``). Without it, a value outside the training range becomes an
+        angle outside ``[0, pi]``; rotations are periodic, so it folds back onto the range
+        (a value below the minimum then behaves like one above the maximum, and so on).
+        With clipping, such values behave like the nearest training extreme. Requires
+        ``input_scaling="minmax"``; training is unaffected.
     optimizer : str or BaseOptimizer, default="adam"
         ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
         :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
@@ -705,6 +720,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
         observable: Any = None,
         *,
         input_scaling: str | None = "minmax",
+        clip_inputs: bool = False,
         optimizer: str | BaseOptimizer = "adam",
         max_iter: int = 50,
         learning_rate_init: float | None = None,
@@ -721,6 +737,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
         self.weight_parameters = weight_parameters
         self.observable = observable
         self.input_scaling = input_scaling
+        self.clip_inputs = clip_inputs
         self.optimizer = optimizer
         self.max_iter = max_iter
         self.learning_rate_init = learning_rate_init
@@ -799,6 +816,13 @@ class QNNRegressor(_BaseCircuitRegressor):
     input_scaling : {"minmax"} or None, default="minmax"
         ``"minmax"`` maps each feature to ``[0, pi]`` using the training rows (constant
         features map to 0); ``None`` passes the values through as angles.
+    clip_inputs : bool, default=False
+        Clip the scaled angles to ``[0, pi]`` at prediction time (like
+        ``MinMaxScaler(clip=True)``). Without it, a value outside the training range becomes an
+        angle outside ``[0, pi]``; rotations are periodic, so it folds back onto the range
+        (a value below the minimum then behaves like one above the maximum, and so on).
+        With clipping, such values behave like the nearest training extreme. Requires
+        ``input_scaling="minmax"``; training is unaffected.
     optimizer : str or BaseOptimizer, default="adam"
         ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
         :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
@@ -887,6 +911,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         ansatz: str | Callable[..., Any] = "qcnn",
         observable: Any = None,
         input_scaling: str | None = "minmax",
+        clip_inputs: bool = False,
         optimizer: str | BaseOptimizer = "adam",
         max_iter: int = 50,
         learning_rate_init: float | None = None,
@@ -906,6 +931,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         self.ansatz = ansatz
         self.observable = observable
         self.input_scaling = input_scaling
+        self.clip_inputs = clip_inputs
         self.optimizer = optimizer
         self.max_iter = max_iter
         self.learning_rate_init = learning_rate_init

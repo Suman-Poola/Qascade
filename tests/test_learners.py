@@ -761,3 +761,73 @@ def test_concurrent_predict_attributes_usage_exactly(estimator: Any) -> None:
     assert model.usage_.expectation_evaluations - start.expectation_evaluations == n_calls * len(X)
     compiled_end = model._get_compiled().usage
     assert compiled_end.circuit_executions - compiled_start.circuit_executions == n_calls * single
+
+
+# --------------------------------------------------------------------------------------------
+# clip_inputs
+# --------------------------------------------------------------------------------------------
+
+
+def _clip_model(**kwargs: Any) -> tuple[QNNRegressor, np.ndarray]:
+    X, y = data_1d(20)
+    return QNNRegressor(n_qubits=2, max_iter=3, random_state=0, **kwargs).fit(X, y), X
+
+
+def test_clip_inputs_default_is_false_and_unchanged() -> None:
+    model, X = _clip_model()
+    assert model.get_params()["clip_inputs"] is False
+    outside = np.array([[-3.0], [-1.2], [1.5], [4.0]])
+    unclipped = QNNRegressor(n_qubits=2, max_iter=3, random_state=0, clip_inputs=False)
+    np.testing.assert_array_equal(
+        unclipped.fit(X, data_1d(20)[1]).predict(outside), model.predict(outside)
+    )
+
+
+def test_clip_inputs_clamps_to_training_extremes() -> None:
+    model, X = _clip_model(clip_inputs=True)
+    low, high = X.min(), X.max()
+    below = model.predict(np.array([[low - 0.5], [low - 7.0]]))
+    above = model.predict(np.array([[high + 0.5], [high + 7.0]]))
+    np.testing.assert_array_equal(below, np.repeat(model.predict([[low]]), 2))
+    np.testing.assert_array_equal(above, np.repeat(model.predict([[high]]), 2))
+
+
+def test_clip_inputs_leaves_in_range_predictions_alone() -> None:
+    clipped, X = _clip_model(clip_inputs=True)
+    plain, _ = _clip_model()
+    np.testing.assert_array_equal(clipped.predict(X), plain.predict(X))
+    mid = np.linspace(X.min(), X.max(), 7).reshape(-1, 1)
+    np.testing.assert_array_equal(clipped.predict(mid), plain.predict(mid))
+
+
+def test_clip_inputs_circuit_regressor() -> None:
+    qc, x, w = one_qubit_model()
+    X, y = data_1d(15)
+    model = CircuitRegressor(qc, x, w, max_iter=2, clip_inputs=True, random_state=0).fit(X, y)
+    np.testing.assert_array_equal(model.predict([[-5.0]]), model.predict([[X.min()]]))
+
+
+def test_clip_inputs_requires_minmax_scaling() -> None:
+    X, y = data_1d(10)
+    with pytest.raises(ValueError, match="clip_inputs"):
+        QNNRegressor(n_qubits=2, input_scaling=None, clip_inputs=True).fit(X, y)
+    with pytest.raises(InvalidParameterError):
+        QNNRegressor(n_qubits=2, clip_inputs="yes").fit(X, y)  # type: ignore[arg-type]
+
+
+def test_clip_inputs_params_and_clone() -> None:
+    model = QNNRegressor(n_qubits=2, clip_inputs=True)
+    assert clone(model).clip_inputs is True
+    assert model.set_params(clip_inputs=False).get_params()["clip_inputs"] is False
+
+
+def test_pickle_from_before_clip_inputs_loads_as_false() -> None:
+    model, X = _clip_model()
+    state = model.__getstate__()
+    del state["clip_inputs"]
+    old = QNNRegressor.__new__(QNNRegressor)
+    old.__setstate__(state)
+    assert old.clip_inputs is False
+    assert old.get_params()["clip_inputs"] is False
+    np.testing.assert_array_equal(old.predict(X), model.predict(X))
+    assert clone(old).clip_inputs is False

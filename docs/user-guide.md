@@ -82,7 +82,9 @@ Without a `weak_learner`, each stage trains a `QNNRegressor()` with its default 
 To change them, pass a configured learner: `weak_learner=QNNRegressor(n_qubits=6, depth=2,
 max_iter=50)`. Its other settings are `conv_reps`, `share_weights`, `feature_map`, `ansatz`,
 `optimizer`, `learning_rate_init`, `estimator`, `pass_manager` and `precision`. Features are
-scaled to [0, pi] using the training rows and encoded as rotation angles. Every qubit count of
+scaled to [0, pi] using the training rows and encoded as rotation angles; values outside the
+training range fold back periodically, and `clip_inputs=True` clips them to the range instead.
+Every qubit count of
 at least two works, not only powers of two.
 
 The booster keeps only boosting parameters, so `GridSearchCV` reaches the learner's settings
