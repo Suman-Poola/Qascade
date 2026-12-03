@@ -750,3 +750,21 @@ def test_docstring_examples() -> None:
     result = doctest.testmod(optimizers, raise_on_error=False)
     assert result.attempted > 0
     assert result.failed == 0
+
+
+def test_adam_pickled_without_schedule_parameters_loads_with_defaults():
+    old = Adam(learning_rate=0.05, max_iter=7)
+    for name in ("schedule", "clip_norm", "decay"):
+        delattr(old, name)  # as pickled before these parameters existed
+    loaded = pickle.loads(pickle.dumps(old))
+    params = clone(loaded).get_params()
+    assert params["schedule"] is None
+    assert params["clip_norm"] is None
+    assert params["decay"] == 0.95
+    assert params["learning_rate"] == 0.05
+    vg = lambda x: (float(np.sum((x - 1) ** 2)), 2 * (x - 1))  # noqa: E731
+    res = loaded.minimize(lambda x: vg(x)[0], np.zeros(2), value_and_gradient=vg)
+    expected = Adam(learning_rate=0.05, max_iter=7).minimize(
+        lambda x: vg(x)[0], np.zeros(2), value_and_gradient=vg
+    )
+    np.testing.assert_array_equal(res.x, expected.x)
