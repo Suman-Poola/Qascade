@@ -79,8 +79,9 @@ from qascade.circuits import (
 )
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import CompiledCircuit, ExpectationEngine, ResourceUsage, resolve_engine
+from qascade.execution._analysis import analyze_circuit
 from qascade.execution._base import _USAGE_LOCK
-from qascade.optimizers import BaseOptimizer, get_optimizer
+from qascade.optimizers import BaseOptimizer, SequentialMinimizer, get_optimizer
 
 __all__ = ["CircuitRegressor", "QNNRegressor"]
 
@@ -234,6 +235,53 @@ class _WeightedMSE:
         residual = out - target
         value = float(np.dot(sw, residual * residual) / total)
         return value, np.asarray(gradient, dtype=np.float64)
+
+
+def _weight_frequency(circuit: Any, parameters: tuple[Any, ...], n_features: int) -> int:
+    """Degree ``K`` of the squared-error loss as a trigonometric polynomial in any one weight.
+
+    A Pauli rotation ``exp(-i theta P / 2)`` with ``theta = a w + b`` makes an expectation value
+    a trigonometric polynomial of degree ``|a|`` in ``w``; a weight that enters several
+    rotations adds the degrees, and squaring doubles it. The rotations come from the engines'
+    own circuit analysis.
+
+    Raises
+    ------
+    ValueError
+        If a weight enters a gate that is not such a rotation, or a slope is not an integer.
+    """
+    analysis = analyze_circuit(circuit, parameters)
+    weights = set(parameters[n_features:])
+    advice = (
+        'Pass an explicit integer, for example SequentialMinimizer(frequency=4); frequency="auto" '
+        "needs every weight to enter only Pauli rotations with an integer slope, because the "
+        "loss is then a trigonometric polynomial of known degree in each weight."
+    )
+    for info in analysis.instructions:
+        if info.has_parameters and info.kind != "rotation":
+            used = {
+                p
+                for param in circuit.data[info.position].operation.params
+                for p in getattr(param, "parameters", ())
+            }
+            if used & weights:
+                raise ValueError(
+                    f"optimizer='sequential' cannot infer its frequency: the instruction "
+                    f"{info.name!r} depends on a weight but is not a Pauli rotation with an "
+                    f"angle affine in one parameter. {advice}"
+                )
+    degree = np.zeros(len(parameters))
+    for rotation in analysis.rotations:
+        if rotation.parameter_index < n_features:
+            continue
+        slope = abs(rotation.coefficient)
+        if abs(slope - round(slope)) > 1e-9:
+            raise ValueError(
+                f"optimizer='sequential' cannot infer its frequency: gate {rotation.name!r} has "
+                f"the non-integer slope {rotation.coefficient} in a weight. {advice}"
+            )
+        degree[rotation.parameter_index] += round(slope)
+    return 2 * max(1, int(degree.max(initial=0)))
 
 
 class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
@@ -570,6 +618,10 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         self._compiled = compiled
 
         optimizer = self._make_optimizer()
+        if isinstance(optimizer, SequentialMinimizer) and optimizer.frequency == "auto":
+            optimizer = clone(optimizer).set_params(
+                frequency=_weight_frequency(circuit, self._parameters, len(features))
+            )
         if optimizer is not None and optimizer.accepts_gradient and not compiled.supports_gradient:
             raise NotSupportedError(
                 f"optimizer={self.optimizer!r} needs gradients, but this circuit cannot be "
@@ -671,11 +723,16 @@ class CircuitRegressor(_BaseCircuitRegressor):
         With clipping, such values behave like the nearest training extreme. Requires
         ``input_scaling="minmax"``; training is unaffected.
     optimizer : str or BaseOptimizer, default="adam"
-        ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
-        :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
-        and used with its own settings (``max_iter`` and ``learning_rate_init`` then only
-        matter through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
-        differentiate; otherwise use ``"spsa"``.
+        ``"adam"``, ``"spsa"``, ``"sequential"`` (alias ``"rotosolve"``), ``"cobyla"`` or
+        ``"lbfgs"`` (see :func:`qascade.optimizers.get_optimizer`), or an optimiser instance,
+        which is cloned and used with its own settings (``max_iter`` and ``learning_rate_init``
+        then only matter through ``max_iter=0``). Gradient-based optimisers need a circuit the
+        engine can differentiate; otherwise use ``"spsa"``. ``"sequential"`` is
+        :class:`~qascade.optimizers.SequentialMinimizer`, a gradient-free sweep over the
+        weights; its ``frequency="auto"`` is set from the circuit as twice the largest number
+        of rotations a weight enters (a shared QCNN weight enters several), and needs every
+        weight to enter only Pauli rotations with integer slopes, else pass an integer
+        ``SequentialMinimizer(frequency=...)``.
     max_iter : int, default=50
         Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
         readout is fitted, at the initial weights.
@@ -873,11 +930,16 @@ class QNNRegressor(_BaseCircuitRegressor):
         With clipping, such values behave like the nearest training extreme. Requires
         ``input_scaling="minmax"``; training is unaffected.
     optimizer : str or BaseOptimizer, default="adam"
-        ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
-        :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
-        and used with its own settings (``max_iter`` and ``learning_rate_init`` then only
-        matter through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
-        differentiate; otherwise use ``"spsa"``.
+        ``"adam"``, ``"spsa"``, ``"sequential"`` (alias ``"rotosolve"``), ``"cobyla"`` or
+        ``"lbfgs"`` (see :func:`qascade.optimizers.get_optimizer`), or an optimiser instance,
+        which is cloned and used with its own settings (``max_iter`` and ``learning_rate_init``
+        then only matter through ``max_iter=0``). Gradient-based optimisers need a circuit the
+        engine can differentiate; otherwise use ``"spsa"``. ``"sequential"`` is
+        :class:`~qascade.optimizers.SequentialMinimizer`, a gradient-free sweep over the
+        weights; its ``frequency="auto"`` is set from the circuit as twice the largest number
+        of rotations a weight enters (a shared QCNN weight enters several), and needs every
+        weight to enter only Pauli rotations with integer slopes, else pass an integer
+        ``SequentialMinimizer(frequency=...)``.
     max_iter : int, default=50
         Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
         readout is fitted, at the initial weights.

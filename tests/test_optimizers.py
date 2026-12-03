@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import doctest
 import pickle
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
 from sklearn.base import clone
 
 from qascade import optimizers
-from qascade.learners import QNNRegressor
+from qascade.execution._analysis import analyze_circuit
+from qascade.learners import QNNRegressor, _weight_frequency, _WeightedMSE
 from qascade.optimizers import (
     SPSA,
     Adam,
@@ -928,7 +929,7 @@ def test_sequential_random_order_is_seeded_and_covers_all_coordinates() -> None:
 
 
 def test_sequential_does_not_move_on_flat_objective() -> None:
-    res = SequentialMinimizer(max_iter=2, n_iter_no_change=None).minimize(
+    res = SequentialMinimizer(max_iter=2, frequency=2, n_iter_no_change=None).minimize(
         lambda x: 3.0, np.array([0.5, -0.2])
     )
     np.testing.assert_array_equal(res.x, [0.5, -0.2])
@@ -938,7 +939,9 @@ def test_sequential_does_not_move_on_flat_objective() -> None:
 def test_sequential_ignores_gradient_and_does_not_require_it() -> None:
     assert not SequentialMinimizer.requires_gradient
     assert not SequentialMinimizer().accepts_gradient
-    res = SequentialMinimizer(max_iter=1).minimize(quad, np.zeros(3), value_and_gradient=quad_vg)
+    res = SequentialMinimizer(max_iter=1, frequency=2).minimize(
+        quad, np.zeros(3), value_and_gradient=quad_vg
+    )
     assert res.n_gradient_evaluations == 0
 
 
@@ -1012,3 +1015,151 @@ def test_qnn_regressor_sequential_warns_for_learning_rate_init() -> None:
     )
     with pytest.warns(UserWarning, match="learning_rate_init"):
         model.fit(X, y)
+
+
+# ------------------------------------------------------------------------------------------
+# frequency="auto" in the learners
+# ------------------------------------------------------------------------------------------
+
+
+class _RecordingSequential(SequentialMinimizer):
+    """Records the frequency each run actually used."""
+
+    seen: ClassVar[list[Any]] = []
+
+    def _run(self, objective: Any, x: Any, rng: Any, callback: Any) -> Any:
+        _RecordingSequential.seen.append(self.frequency)
+        return super()._run(objective, x, rng, callback)
+
+
+def _fit_problem(n_qubits: int) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(0)
+    X = rng.uniform(-1.0, 1.0, size=(20, n_qubits))
+    return X, np.cos(np.pi * X[:, 0]) * X[:, 1]
+
+
+def _occurrences(model: QNNRegressor) -> np.ndarray:
+    counts = analyze_circuit(model._circuit, model._parameters).shift_counts[
+        model._n_feature_parameters :
+    ]
+    return np.asarray(counts)
+
+
+def test_sequential_standalone_auto_raises() -> None:
+    assert SequentialMinimizer().frequency == "auto"
+    with pytest.raises(ValueError, match=r"resolved by the Qascade learners.*integer frequency"):
+        SequentialMinimizer().minimize(quad, np.zeros(3))
+    with pytest.raises(TypeError, match="frequency must be an integer"):
+        SequentialMinimizer(frequency="fast").minimize(quad, np.zeros(3))
+
+
+def test_auto_frequency_is_twice_max_occurrences_for_default_qcnn() -> None:
+    X, y = _fit_problem(4)
+    _RecordingSequential.seen.clear()
+    opt = _RecordingSequential(max_iter=1)
+    model = QNNRegressor(n_qubits=4, optimizer=opt, random_state=0).fit(X, y)
+    occurrences = _occurrences(model)
+    assert occurrences.max() > 1  # the default QCNN shares weights
+    assert _RecordingSequential.seen == [2 * int(occurrences.max())]
+    assert opt.frequency == "auto"  # the user's object is not mutated
+    assert model.optimizer.frequency == "auto"
+    assert _weight_frequency(
+        model._circuit, model._parameters, model._n_feature_parameters
+    ) == 2 * int(occurrences.max())
+
+
+def test_auto_frequency_for_hardware_efficient_is_two() -> None:
+    X, y = _fit_problem(3)
+    _RecordingSequential.seen.clear()
+    model = QNNRegressor(
+        n_qubits=3, ansatz="hardware_efficient", optimizer=_RecordingSequential(max_iter=1)
+    ).fit(X, y)
+    assert _occurrences(model).max() == 1
+    assert _RecordingSequential.seen == [2]
+
+
+def test_explicit_frequency_is_respected() -> None:
+    X, y = _fit_problem(4)
+    _RecordingSequential.seen.clear()
+    QNNRegressor(
+        n_qubits=4, optimizer=_RecordingSequential(max_iter=1, frequency=3), random_state=0
+    ).fit(X, y)
+    assert _RecordingSequential.seen == [3]
+
+
+def test_auto_frequency_by_name_resolves_too() -> None:
+    X, y = _fit_problem(4)
+    model = QNNRegressor(n_qubits=4, optimizer="sequential", max_iter=1, random_state=0)
+    model.fit(X, y)
+    assert clone(model).get_params()["optimizer"] == "sequential"
+
+
+def test_reconstruction_is_exact_for_the_learner_objective() -> None:
+    X, y = _fit_problem(4)
+    model = QNNRegressor(n_qubits=4, optimizer="sequential", max_iter=1, random_state=0)
+    model.fit(X, y)
+    compiled = model._get_compiled()
+    angles = model._derive_parameters(model._scale_inputs(X))
+    target = (y - y.mean()) / np.max(np.abs(y - y.mean()))
+    objective = _WeightedMSE(
+        compiled, angles, target, np.ones(len(y)), None, np.random.default_rng(0)
+    )
+    k = _weight_frequency(model._circuit, model._parameters, model._n_feature_parameters)
+    rng = np.random.default_rng(1)
+    base = rng.uniform(-np.pi, np.pi, size=len(model.weights_))
+    shared = int(np.argmax(_occurrences(model)))
+    for j in {shared, 0, len(base) - 1}:
+
+        def along(t: Any, j: int = j) -> float:
+            w = base.copy()
+            w[j] = t
+            return objective.value(w)
+
+        points = 2.0 * np.pi * np.arange(2 * k + 1) / (2 * k + 1)
+        a0, a, b = optimizers._fit_trigonometric(np.array([along(t) for t in points]))
+        for t in rng.uniform(-np.pi, np.pi, size=5):
+            harmonics = np.arange(1, k + 1)
+            rebuilt = a0 + np.cos(harmonics * t) @ a + np.sin(harmonics * t) @ b
+            assert rebuilt == pytest.approx(along(t), abs=1e-9)
+        if j == shared:
+            # one degree too low is visibly wrong for the most shared weight
+            low = 2 * (k - 1) + 1
+            pts = 2.0 * np.pi * np.arange(low) / low
+            a0, a, b = optimizers._fit_trigonometric(np.array([along(t) for t in pts]))
+            h = np.arange(1, a.size + 1)
+            assert abs(a0 + np.cos(h * 0.77) @ a + np.sin(h * 0.77) @ b - along(0.77)) > 1e-6
+
+
+def test_auto_frequency_rejects_non_rotation_and_non_integer_slopes() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+
+    x, w = Parameter("x"), Parameter("w")
+    half = QuantumCircuit(1)
+    half.rx(x, 0)
+    half.ry(0.5 * w, 0)
+    with pytest.raises(ValueError, match=r"non-integer slope.*explicit integer"):
+        _weight_frequency(half, (x, w), 1)
+    nonrot = QuantumCircuit(1)
+    nonrot.rx(x, 0)
+    nonrot.u(w, 0.1, 0.2, 0)
+    with pytest.raises(ValueError, match=r"not a Pauli rotation.*explicit integer"):
+        _weight_frequency(nonrot, (x, w), 1)
+    twice = QuantumCircuit(1)
+    twice.rx(x, 0)
+    twice.ry(2 * w, 0)
+    twice.rz(w, 0)
+    assert _weight_frequency(twice, (x, w), 1) == 6
+
+
+def test_sequential_vs_adam_on_four_qubit_qcnn() -> None:
+    X, y = _fit_problem(4)
+    seq = QNNRegressor(n_qubits=4, optimizer="sequential", max_iter=3, random_state=0).fit(X, y)
+    adam = QNNRegressor(n_qubits=4, optimizer="adam", max_iter=30, random_state=0).fit(X, y)
+    print(
+        f"sequential: loss {seq.loss_curve_[-1]:.5f}, "
+        f"executions {seq.usage_.circuit_executions}; "
+        f"adam: loss {adam.loss_curve_[-1]:.5f}, executions {adam.usage_.circuit_executions}"
+    )
+    assert seq.loss_curve_[-1] <= seq.loss_curve_[0]
+    assert seq.loss_curve_[-1] <= 1.5 * adam.loss_curve_[-1] + 0.05

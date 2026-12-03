@@ -798,13 +798,21 @@ class SequentialMinimizer(BaseOptimizer):
     ----------
     max_iter : int, default=10
         Maximum number of sweeps over all coordinates, at least 1.
-    frequency : int, default=2
+    frequency : int or "auto", default="auto"
         ``K``, the degree of ``fun`` as a trigonometric polynomial in one coordinate, at
         least 1. A squared error of circuit outputs (the loss of the Qascade learners) has
-        degree ``2 R`` in a weight that enters ``R`` rotations, so the default 2 is exact for
-        a weight used once; a weight shared by ``R`` rotations (``share_weights``) needs
-        ``frequency = 2 R``. If ``K`` is too small the reconstruction is only approximate and
-        a sweep may raise the objective; the best iterate is still returned.
+        degree ``2 R`` in a weight that enters ``R`` rotations (each counted with its integer
+        slope), so 2 is exact for a weight used once, while a weight shared by several
+        rotations (``share_weights`` in the QCNN, the default of ``QNNRegressor``) needs
+        ``2 R``. ``"auto"`` is resolved by ``QNNRegressor`` and ``CircuitRegressor``: they
+        compute ``K = 2 * max over weights of the sum of |slope|`` over the rotations the
+        weight enters and fit with a clone of this optimiser that has that integer
+        ``frequency`` (the object you passed is not changed). If a weight enters a gate that
+        is not a Pauli rotation with an angle affine in the weight, or with a non-integer
+        slope, the learner raises ``ValueError`` and asks for an integer. Calling
+        :meth:`minimize` directly with ``"auto"`` raises ``ValueError``. If ``K`` is too
+        small the reconstruction is only approximate and a sweep may raise the objective;
+        the best iterate is still returned.
     order : {"cyclic", "random"}, default="cyclic"
         Visiting order of the coordinates in each sweep; ``"random"`` draws a fresh
         permutation per sweep.
@@ -847,7 +855,7 @@ class SequentialMinimizer(BaseOptimizer):
     def __init__(
         self,
         max_iter: int = 10,
-        frequency: int = 2,
+        frequency: int | Literal["auto"] = "auto",
         order: Literal["cyclic", "random"] = "cyclic",
         tol: float = 0.0,
         n_iter_no_change: int | None = 3,
@@ -860,7 +868,8 @@ class SequentialMinimizer(BaseOptimizer):
 
     def _validate_params(self) -> None:
         _integer(self.max_iter, "max_iter", 1)
-        _integer(self.frequency, "frequency", 1)
+        if not (isinstance(self.frequency, str) and self.frequency == "auto"):
+            _integer(self.frequency, "frequency", 1)
         if not isinstance(self.order, str):
             raise TypeError(f"order must be 'cyclic' or 'random', got {type(self.order).__name__}.")
         if self.order not in _SEQUENTIAL_ORDERS:
@@ -876,6 +885,14 @@ class SequentialMinimizer(BaseOptimizer):
         rng: np.random.Generator,
         callback: Callback | None,
     ) -> _Outcome:
+        if isinstance(self.frequency, str):
+            raise ValueError(
+                'frequency="auto" is resolved by the Qascade learners (QNNRegressor, '
+                "CircuitRegressor) from the circuit they build: K is twice the largest number "
+                "of rotations a weight enters. Used on its own, SequentialMinimizer cannot know "
+                "the degree of your objective, so pass an integer frequency, for example "
+                "SequentialMinimizer(frequency=2)."
+            )
         tol = float(self.tol)
         patience = self.n_iter_no_change
         n_points = 2 * int(self.frequency) + 1
