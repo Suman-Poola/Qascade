@@ -1,4 +1,4 @@
-"""Optimisers for circuit weights: Adam, SPSA and a SciPy wrapper.
+"""Optimisers for circuit weights: Adam, SPSA, a sequential minimiser and a SciPy wrapper.
 
 All optimisers share one interface, :meth:`BaseOptimizer.minimize`, and follow scikit-learn
 parameter conventions (no logic in ``__init__``, ``get_params``/``set_params``), so they can be
@@ -43,6 +43,7 @@ __all__ = [
     "BaseOptimizer",
     "OptimizerResult",
     "ScipyOptimizer",
+    "SequentialMinimizer",
     "get_optimizer",
 ]
 
@@ -711,6 +712,219 @@ class SPSA(BaseOptimizer):
 
 
 # --------------------------------------------------------------------------------------------
+# sequential minimisation (Rotosolve)
+# --------------------------------------------------------------------------------------------
+
+_SEQUENTIAL_ORDERS = ("cyclic", "random")
+
+
+def _fit_trigonometric(samples: FloatArray) -> tuple[float, FloatArray, FloatArray]:
+    """Return ``(a0, a, b)`` of ``f(t) = a0 + sum_k a_k cos(k t) + b_k sin(k t)``.
+
+    ``samples`` holds ``f`` at the ``2K + 1`` equidistant points ``t_m = 2 pi m / (2K + 1)``;
+    the discrete Fourier transform recovers the degree-``K`` trigonometric polynomial exactly.
+    """
+    n = samples.size
+    k = (n - 1) // 2
+    coefficients = np.fft.fft(samples) / n
+    return (
+        float(coefficients[0].real),
+        2.0 * coefficients[1 : k + 1].real,
+        -2.0 * coefficients[1 : k + 1].imag,
+    )
+
+
+def _minimize_trigonometric(samples: FloatArray) -> tuple[float, float]:
+    """Return ``(t, f(t))`` for the global minimum of the trigonometric fit of ``samples``.
+
+    The fit is evaluated on a dense periodic grid of ``max(512, 64 (2K+1))`` points, which is
+    far finer than the ``pi / K`` spacing of the extrema of a degree-``K`` polynomial; every grid
+    local minimum is then refined by bounded Brent search inside its two neighbouring cells and
+    the lowest refined value wins. ``t`` is returned in ``(-pi, pi]``.
+    """
+    a0, a, b = _fit_trigonometric(samples)
+    harmonics = np.arange(1, a.size + 1, dtype=np.float64)
+
+    def value(t: float | NDArray[np.floating[Any]]) -> FloatArray:
+        phase = np.multiply.outer(np.asarray(t, dtype=np.float64), harmonics)
+        return np.asarray(a0 + np.cos(phase) @ a + np.sin(phase) @ b, dtype=np.float64)
+
+    size = max(512, 64 * samples.size)
+    step = 2.0 * math.pi / size
+    grid = step * np.arange(size)
+    values = value(grid)
+    is_local = (values <= np.roll(values, 1)) & (values <= np.roll(values, -1))
+    best_t, best_value = float(grid[int(np.argmin(values))]), float(values.min())
+    for index in np.flatnonzero(is_local):
+        centre = float(grid[index])
+        refined = _scipy_optimize.minimize_scalar(
+            lambda t: float(value(t)),
+            bounds=(centre - step, centre + step),
+            method="bounded",
+            options={"xatol": 1e-12},
+        )
+        if refined.fun < best_value:
+            best_t, best_value = float(refined.x), float(refined.fun)
+    wrapped = (best_t + math.pi) % (2.0 * math.pi) - math.pi
+    return wrapped, best_value
+
+
+class SequentialMinimizer(BaseOptimizer):
+    """Gradient-free coordinate-wise minimisation by trigonometric reconstruction (Rotosolve).
+
+    Each sweep visits every coordinate once; for coordinate ``j`` it evaluates ``fun`` at the
+    ``2K + 1`` equidistant angles ``x_j + 2 pi m / (2K + 1)``, ``m = 0, ..., 2K`` (the others
+    held fixed), reconstructs the one-parameter function exactly as a trigonometric polynomial
+    of degree ``K`` and moves ``x_j`` to its global minimum. With ``K = 1`` this is
+    Rotosolve (Ostaszewski et al., 2021; Nakanishi, Fujii and Todo, 2020); larger ``K`` is the
+    general reconstruction of Wierichs et al. (2022). There is no learning rate.
+
+    **Cost.** Every full sweep costs exactly ``n * (2K + 1)`` calls of ``fun`` (``n`` is the
+    size of ``x0``); the final iterate then costs one more. The current point is one of the
+    ``2K + 1`` evaluations of the first coordinate of a sweep, so its value is free and is
+    recorded in ``history``: ``history[k]`` is the value at the iterate that starts sweep ``k``
+    (as for :class:`Adam`). ``max_iter`` is a number of sweeps. If the run is stopped by the
+    callback or by early stopping, the stopping sweep has evaluated its first coordinate but
+    not updated it, so that sweep costs ``2K + 1`` calls only.
+
+    **Returned iterate.** The one with the lowest recorded value; if ``max_iter`` is reached
+    the final iterate is evaluated once and returned if it is better. A coordinate does not
+    move unless its reconstructed minimum is lower than the sampled value at the current
+    angle. Early stopping: when ``n_iter_no_change`` consecutive sweeps fail to improve the
+    best value by more than ``tol``, the run stops with ``converged=True``. Randomness (the
+    visiting order for ``order="random"``) comes from the ``rng`` given to :meth:`minimize`.
+
+    Parameters
+    ----------
+    max_iter : int, default=10
+        Maximum number of sweeps over all coordinates, at least 1.
+    frequency : int, default=2
+        ``K``, the degree of ``fun`` as a trigonometric polynomial in one coordinate, at
+        least 1. A squared error of circuit outputs (the loss of the Qascade learners) has
+        degree ``2 R`` in a weight that enters ``R`` rotations, so the default 2 is exact for
+        a weight used once; a weight shared by ``R`` rotations (``share_weights``) needs
+        ``frequency = 2 R``. If ``K`` is too small the reconstruction is only approximate and
+        a sweep may raise the objective; the best iterate is still returned.
+    order : {"cyclic", "random"}, default="cyclic"
+        Visiting order of the coordinates in each sweep; ``"random"`` draws a fresh
+        permutation per sweep.
+    tol : float, default=0.0
+        Minimum improvement of the best value that resets the no-change counter.
+    n_iter_no_change : int or None, default=3
+        Patience for early stopping, in sweeps; ``None`` disables it.
+
+    Notes
+    -----
+    A parameter ``theta`` that enters the circuit through ``exp(-i theta P / 2)`` makes an
+    expectation value ``a + b cos(theta) + c sin(theta)``; ``R`` such gates make it a
+    trigonometric polynomial of degree ``R``, and its square one of degree ``2R``. A
+    degree-``K`` polynomial has ``2K + 1`` real coefficients, which equidistant samples
+    determine by a discrete Fourier transform. The minimum of the reconstruction is found on
+    a dense grid of ``max(512, 64 (2K + 1))`` points followed by a bounded Brent refinement of
+    every grid local minimum; this avoids the root filtering that a companion-matrix solution
+    of the derivative needs near double roots, and costs no objective evaluations.
+
+    References
+    ----------
+    .. [1] M. Ostaszewski, E. Grant and M. Benedetti, "Structure optimization for
+       parameterized quantum circuits", Quantum 5, 391 (2021).
+    .. [2] K. M. Nakanishi, K. Fujii and S. Todo, "Sequential minimal optimization for
+       quantum-classical hybrid algorithms", Phys. Rev. Research 2, 043158 (2020).
+    .. [3] D. Wierichs, J. Izaac, C. Wang and C. Y.-Y. Lin, "General parameter-shift rules for
+       quantum gradients", Quantum 6, 677 (2022).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> res = SequentialMinimizer(max_iter=1, frequency=1).minimize(
+    ...     lambda x: float(-np.sum(np.cos(x - 1.0))), np.zeros(2))
+    >>> bool(np.allclose(res.x, 1.0)), res.n_function_evaluations
+    (True, 7)
+    """
+
+    requires_gradient: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        max_iter: int = 10,
+        frequency: int = 2,
+        order: Literal["cyclic", "random"] = "cyclic",
+        tol: float = 0.0,
+        n_iter_no_change: int | None = 3,
+    ) -> None:
+        self.max_iter = max_iter
+        self.frequency = frequency
+        self.order = order
+        self.tol = tol
+        self.n_iter_no_change = n_iter_no_change
+
+    def _validate_params(self) -> None:
+        _integer(self.max_iter, "max_iter", 1)
+        _integer(self.frequency, "frequency", 1)
+        if not isinstance(self.order, str):
+            raise TypeError(f"order must be 'cyclic' or 'random', got {type(self.order).__name__}.")
+        if self.order not in _SEQUENTIAL_ORDERS:
+            raise ValueError(f"order must be 'cyclic' or 'random', got {self.order!r}.")
+        _non_negative(self.tol, "tol")
+        if self.n_iter_no_change is not None:
+            _integer(self.n_iter_no_change, "n_iter_no_change", 1)
+
+    def _run(
+        self,
+        objective: _CountedObjective,
+        x: FloatArray,
+        rng: np.random.Generator,
+        callback: Callback | None,
+    ) -> _Outcome:
+        tol = float(self.tol)
+        patience = self.n_iter_no_change
+        n_points = 2 * int(self.frequency) + 1
+        offsets = 2.0 * math.pi * np.arange(n_points) / n_points
+        best_x, best_value = x.copy(), math.inf
+        history: list[float] = []
+        no_change = 0
+        converged = False
+        stopped = False
+        message = "Maximum number of iterations reached."
+        for k in range(int(self.max_iter)):
+            order = rng.permutation(x.size) if self.order == "random" else np.arange(x.size)
+            for position, j in enumerate(order):
+                samples = np.empty(n_points)
+                for m in range(n_points):
+                    probe = x.copy()
+                    probe[j] += offsets[m]
+                    samples[m] = objective.value(probe)
+                if position == 0:
+                    value = float(samples[0])
+                    history.append(value)
+                    no_change = 0 if value < best_value - tol else no_change + 1
+                    if value < best_value:
+                        best_x, best_value = x.copy(), value
+                    if _notify(callback, k + 1, x, value):
+                        message = "Stopped by the callback."
+                        stopped = True
+                    elif patience is not None and no_change >= patience:
+                        converged = stopped = True
+                        message = (
+                            f"The best value did not improve by more than tol={tol} for "
+                            f"{patience} sweeps."
+                        )
+                    if stopped:
+                        break
+                shift, minimum = _minimize_trigonometric(samples)
+                if minimum < samples[0]:
+                    x = x.copy()
+                    x[j] += shift
+            if stopped:
+                break
+        else:
+            value = objective.value(x)
+            if value < best_value:
+                best_x, best_value = x.copy(), value
+        return _Outcome(best_x, best_value, len(history), converged, history, message)
+
+
+# --------------------------------------------------------------------------------------------
 # SciPy
 # --------------------------------------------------------------------------------------------
 
@@ -861,6 +1075,8 @@ class ScipyOptimizer(BaseOptimizer):
 _OPTIMIZER_FACTORIES: dict[str, Callable[[], BaseOptimizer]] = {
     "adam": Adam,
     "spsa": SPSA,
+    "sequential": SequentialMinimizer,
+    "rotosolve": SequentialMinimizer,
     "cobyla": lambda: ScipyOptimizer(method="COBYLA"),
     "lbfgs": lambda: ScipyOptimizer(method="L-BFGS-B"),
 }
@@ -872,8 +1088,9 @@ def get_optimizer(name_or_instance: str | BaseOptimizer, **overrides: Any) -> Ba
     Parameters
     ----------
     name_or_instance : str or BaseOptimizer
-        ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (case-insensitive), or an optimiser
-        instance, which is cloned (the original is never modified).
+        ``"adam"``, ``"spsa"``, ``"sequential"`` (alias ``"rotosolve"``), ``"cobyla"`` or
+        ``"lbfgs"`` (case-insensitive), or an optimiser instance, which is cloned (the original
+        is never modified).
     **overrides
         Parameter values to set. An override whose value is ``None`` is always ignored
         (``None`` means "keep the optimiser's own setting"), whether or not the optimiser has

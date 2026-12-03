@@ -18,6 +18,7 @@ from qascade.optimizers import (
     BaseOptimizer,
     OptimizerResult,
     ScipyOptimizer,
+    SequentialMinimizer,
     get_optimizer,
 )
 
@@ -768,3 +769,246 @@ def test_adam_pickled_without_schedule_parameters_loads_with_defaults():
         lambda x: vg(x)[0], np.zeros(2), value_and_gradient=vg
     )
     np.testing.assert_array_equal(res.x, expected.x)
+
+
+# ------------------------------------------------------------------------------------------
+# sequential minimisation (Rotosolve)
+# ------------------------------------------------------------------------------------------
+
+
+def _wrap(angle: Any) -> Any:
+    return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def test_sequential_one_step_exact_single_frequency() -> None:
+    counter = Counter()
+    fun = counter.fun(lambda x: float(0.7 + 1.3 * np.cos(x[0] + 0.4)))
+    res = SequentialMinimizer(max_iter=1, frequency=1).minimize(fun, [2.0])
+    assert _wrap(res.x[0] - (np.pi - 0.4)) == pytest.approx(0.0, abs=1e-8)
+    assert res.fun == pytest.approx(0.7 - 1.3, abs=1e-10)
+    assert res.n_function_evaluations == counter.fun_calls == 3 + 1
+
+
+def test_sequential_one_step_exact_two_frequencies() -> None:
+    def f(x: np.ndarray) -> float:
+        return float(0.3 + np.cos(x[0] - 0.5) + 0.8 * np.sin(2 * x[0] + 1.0))
+
+    grid = np.linspace(-np.pi, np.pi, 200001)
+    values = 0.3 + np.cos(grid - 0.5) + 0.8 * np.sin(2 * grid + 1.0)
+    res = SequentialMinimizer(max_iter=1, frequency=2).minimize(f, [0.1])
+    assert res.fun == pytest.approx(values.min(), abs=1e-8)
+    assert res.fun == pytest.approx(f(res.x))
+    # frequency 1 cannot represent the second harmonic: strictly worse here
+    worse = SequentialMinimizer(max_iter=1, frequency=1).minimize(f, [0.1])
+    assert worse.fun > res.fun + 1e-3
+
+
+def test_sequential_finds_global_minimum_among_several() -> None:
+    def f(x: np.ndarray) -> float:
+        return float(np.cos(2 * x[0]) + 0.3 * np.cos(x[0]))
+
+    best = min(f(np.array([t])) for t in np.linspace(-np.pi, np.pi, 100001))
+    for start in (0.0, 1.0, 2.5):
+        res = SequentialMinimizer(max_iter=1, frequency=2).minimize(f, [start])
+        assert res.fun == pytest.approx(best, abs=1e-8)
+
+
+def test_sequential_separable_sum_converges_in_one_sweep() -> None:
+    shifts = np.array([0.3, -1.1, 2.0, 0.9])
+
+    def f(x: np.ndarray) -> float:
+        return float(np.sum(1.0 - np.cos(x - shifts)))
+
+    res = SequentialMinimizer(max_iter=1, frequency=1).minimize(f, np.zeros(4))
+    np.testing.assert_allclose(_wrap(res.x - shifts), 0.0, atol=1e-7)
+    assert res.fun == pytest.approx(0.0, abs=1e-10)
+
+
+def test_sequential_squared_error_of_shared_rotations_needs_frequency_2r() -> None:
+    # an output with R = 2 occurrences of the angle has degree 2, its squared error degree 4
+    def out(t: Any) -> Any:
+        return 0.6 * np.cos(t + 0.2) + 0.4 * np.cos(2 * t - 0.7)
+
+    def f(x: np.ndarray) -> float:
+        return float((out(x[0]) - 0.25) ** 2)
+
+    grid = np.linspace(-np.pi, np.pi, 400001)
+    exact = SequentialMinimizer(max_iter=1, frequency=4).minimize(f, [0.3])
+    assert exact.fun == pytest.approx(((out(grid) - 0.25) ** 2).min(), abs=1e-9)
+
+
+@pytest.mark.parametrize("frequency", [1, 2, 3])
+@pytest.mark.parametrize("n", [1, 3])
+def test_sequential_evaluation_counts(frequency: int, n: int) -> None:
+    counter = Counter()
+    res = SequentialMinimizer(max_iter=4, frequency=frequency, n_iter_no_change=None).minimize(
+        counter.fun(lambda x: float(np.sum(np.cos(x)))), np.ones(n)
+    )
+    assert res.n_iter == 4
+    assert res.n_function_evaluations == counter.fun_calls == 4 * n * (2 * frequency + 1) + 1
+    assert res.n_gradient_evaluations == 0
+
+
+def test_sequential_history_best_iterate_and_final_evaluation() -> None:
+    def f(x: np.ndarray) -> float:
+        return float(np.sum(1.0 - np.cos(x - 0.5)) + 0.1 * np.cos(2 * x[0]))
+
+    res = SequentialMinimizer(max_iter=6, frequency=2, n_iter_no_change=None).minimize(
+        f, [2.0, -1.0]
+    )
+    assert len(res.history) == res.n_iter == 6
+    assert res.history[0] == pytest.approx(f(np.array([2.0, -1.0])))
+    assert res.fun == pytest.approx(f(res.x))
+    assert res.fun <= min(res.history) + 1e-12
+    assert res.history[-1] <= res.history[0]
+
+
+def test_sequential_never_returns_worse_than_start() -> None:
+    # wrong frequency on purpose: the reconstruction is only approximate
+    def f(x: np.ndarray) -> float:
+        return float(np.sum(np.cos(3 * x) + 0.5 * np.cos(x)))
+
+    x0 = np.array([0.4, 1.7])
+    res = SequentialMinimizer(max_iter=5, frequency=1, n_iter_no_change=None).minimize(f, x0)
+    assert res.fun <= f(x0) + 1e-12
+
+
+def test_sequential_early_stopping() -> None:
+    counter = Counter()
+    res = SequentialMinimizer(max_iter=50, frequency=1, n_iter_no_change=2).minimize(
+        counter.fun(lambda x: float(np.sum(1.0 - np.cos(x - 1.0)))), np.zeros(2), rng=0
+    )
+    assert res.converged
+    assert "sweeps" in res.message
+    assert res.n_iter < 50
+    assert res.n_function_evaluations == counter.fun_calls
+    assert res.fun == pytest.approx(0.0, abs=1e-9)
+    assert len(res.history) == res.n_iter
+
+
+def test_sequential_tol_counts_small_gains_as_no_change() -> None:
+    res = SequentialMinimizer(max_iter=50, frequency=1, tol=1e9, n_iter_no_change=2).minimize(
+        lambda x: float(np.sum(1.0 - np.cos(x - 1.0))), np.zeros(2)
+    )
+    assert res.converged
+    assert res.n_iter == 3
+
+
+def test_sequential_callback_stops_and_counts() -> None:
+    counter = Counter()
+    seen: list[tuple[int, float]] = []
+
+    def cb(iteration: int, x: np.ndarray, value: float) -> bool:
+        seen.append((iteration, value))
+        return iteration >= 2
+
+    res = SequentialMinimizer(max_iter=10, frequency=1, n_iter_no_change=None).minimize(
+        counter.fun(lambda x: float(np.sum(1.0 - np.cos(x - 1.0)))), np.zeros(3), callback=cb
+    )
+    assert res.n_iter == 2 == len(res.history)
+    assert [s[0] for s in seen] == [1, 2]
+    assert [s[1] for s in seen] == res.history
+    assert not res.converged
+    assert "callback" in res.message
+    # one full sweep, then the first coordinate of the stopping sweep; no final evaluation
+    assert res.n_function_evaluations == counter.fun_calls == 3 * 3 + 3
+
+
+def test_sequential_random_order_is_seeded_and_covers_all_coordinates() -> None:
+    shifts = np.array([0.3, -1.1, 2.0, 0.9])
+
+    def f(x: np.ndarray) -> float:
+        return float(np.sum(1.0 - np.cos(x - shifts)))
+
+    opt = SequentialMinimizer(max_iter=1, frequency=1, order="random")
+    a = opt.minimize(f, np.zeros(4), rng=7)
+    b = opt.minimize(f, np.zeros(4), rng=7)
+    np.testing.assert_array_equal(a.x, b.x)
+    np.testing.assert_allclose(_wrap(a.x - shifts), 0.0, atol=1e-7)
+
+
+def test_sequential_does_not_move_on_flat_objective() -> None:
+    res = SequentialMinimizer(max_iter=2, n_iter_no_change=None).minimize(
+        lambda x: 3.0, np.array([0.5, -0.2])
+    )
+    np.testing.assert_array_equal(res.x, [0.5, -0.2])
+    assert res.fun == 3.0
+
+
+def test_sequential_ignores_gradient_and_does_not_require_it() -> None:
+    assert not SequentialMinimizer.requires_gradient
+    assert not SequentialMinimizer().accepts_gradient
+    res = SequentialMinimizer(max_iter=1).minimize(quad, np.zeros(3), value_and_gradient=quad_vg)
+    assert res.n_gradient_evaluations == 0
+
+
+def test_sequential_clone_pickle_and_params() -> None:
+    opt = SequentialMinimizer(max_iter=3, frequency=4, order="random", tol=1e-3)
+    assert sorted(opt.get_params()) == [
+        "frequency",
+        "max_iter",
+        "n_iter_no_change",
+        "order",
+        "tol",
+    ]
+    assert clone(opt).get_params() == opt.get_params()
+    assert pickle.loads(pickle.dumps(opt)).get_params() == opt.get_params()
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "error", "match"),
+    [
+        (SequentialMinimizer(max_iter=0), ValueError, "max_iter must be at least 1"),
+        (SequentialMinimizer(max_iter=1.5), TypeError, "max_iter must be an integer"),
+        (SequentialMinimizer(frequency=0), ValueError, "frequency must be at least 1"),
+        (SequentialMinimizer(frequency=True), TypeError, "frequency must be an integer"),
+        (SequentialMinimizer(order="shuffled"), ValueError, "order must be"),
+        (SequentialMinimizer(order=1), TypeError, "order must be"),
+        (SequentialMinimizer(tol=-1.0), ValueError, "tol must be non-negative"),
+        (SequentialMinimizer(n_iter_no_change=0), ValueError, "n_iter_no_change"),
+    ],
+)
+def test_sequential_invalid_parameters(optimizer: BaseOptimizer, error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        optimizer.minimize(quad, np.zeros(3))
+
+
+def test_sequential_empty_x0() -> None:
+    res = SequentialMinimizer().minimize(lambda x: 2.5, [])
+    assert res.fun == 2.5
+    assert res.n_function_evaluations == 1
+
+
+def test_get_optimizer_sequential_names() -> None:
+    assert isinstance(get_optimizer("sequential"), SequentialMinimizer)
+    assert isinstance(get_optimizer(" Rotosolve "), SequentialMinimizer)
+    built = get_optimizer("sequential", max_iter=4, learning_rate=None)
+    assert built.max_iter == 4
+    with pytest.raises(TypeError, match="no parameter 'learning_rate'"):
+        get_optimizer("sequential", learning_rate=0.1)
+
+
+def _regression_problem() -> tuple[np.ndarray, np.ndarray]:
+    X = np.linspace(-1.0, 1.0, 16).reshape(-1, 1)
+    return X, np.cos(np.pi * X[:, 0])
+
+
+def test_qnn_regressor_with_sequential_optimizer() -> None:
+    X, y = _regression_problem()
+    seq = QNNRegressor(n_qubits=2, optimizer="sequential", max_iter=4, random_state=0).fit(X, y)
+    adam = QNNRegressor(n_qubits=2, optimizer="adam", max_iter=30, random_state=0).fit(X, y)
+    assert 1 <= seq.n_iter_ <= 4
+    assert np.all(np.isfinite(seq.loss_curve_))
+    assert seq.loss_curve_[-1] <= seq.loss_curve_[0]
+    # comparable to Adam on a tiny problem: loosely, within a generous factor
+    assert seq.loss_curve_[-1] <= max(2.0 * min(adam.loss_curve_), 0.05)
+    assert clone(seq).get_params()["optimizer"] == "sequential"
+
+
+def test_qnn_regressor_sequential_warns_for_learning_rate_init() -> None:
+    X, y = _regression_problem()
+    model = QNNRegressor(
+        n_qubits=2, optimizer="sequential", max_iter=1, learning_rate_init=0.1, random_state=0
+    )
+    with pytest.warns(UserWarning, match="learning_rate_init"):
+        model.fit(X, y)
