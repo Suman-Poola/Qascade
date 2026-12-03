@@ -116,8 +116,8 @@ Hardware:
   and document IBM Runtime sessions and batch mode.
 - **A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
   before a stage starts.
-- **In progress. End-to-end tests** of learners and boosters on Aer noise models and fake IBM backends. Today
-  these backends are tested at engine level only.
+- **Done. End-to-end tests** of learners and boosters on Aer noise models, fake IBM backends
+  and IBM Runtime local mode. Before, these backends were tested at engine level only.
 - **Profile the Estimator-primitive path.** Its parameter-shift gradients cost two circuits per
   rotation per sample.
 - **Transpile once per fit.** Reuse the compiled and transpiled circuit across boosting stages.

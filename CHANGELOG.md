@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   circuit learner to a backend in one call, for example after loading a model.
 - A `UserWarning` when `learning_rate_init` is set but the optimiser is not Adam, instead of
   ignoring it silently.
+- End-to-end tests of learners and boosters on Aer (exact, sampled and with a fake device's
+  noise model), on fake IBM backends with a pass manager, and in IBM Runtime local mode.
 - `Adam` takes a learning-rate `schedule` (`"cosine"`, `"exponential"` with `decay`, or a
   callable) and `clip_norm` for gradient-norm clipping. The defaults are unchanged.
 - `CompiledCircuit.value_and_weighted_gradient`, which returns the expectation values and a
