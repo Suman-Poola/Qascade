@@ -216,6 +216,20 @@ def test_booster_attach_reattaches_a_primitive(data):
     np.testing.assert_allclose(restored.predict(X), model.predict(X), atol=1e-12)
 
 
+def test_booster_attach_reattaches_the_weak_learner_for_warm_start(data):
+    X, y = data[0], data[1]
+    learner = QNNRegressor(
+        n_qubits=2, max_iter=1, estimator=StatevectorEstimator(seed=0), precision=0.05
+    )
+    model = QNNBoostRegressor(weak_learner=learner, n_estimators=1, random_state=0).fit(X, y)
+    restored = pickle.loads(pickle.dumps(model))
+    estimator = StatevectorEstimator(seed=0)
+    restored.attach(estimator=estimator)
+    assert restored.weak_learner.estimator is estimator
+    restored.set_params(warm_start=True, n_estimators=2).fit(X, y)
+    assert restored.n_estimators_ == 2
+
+
 def test_booster_attach_unfitted_raises():
     for model in (QNNBoostRegressor(), QNNBoostClassifier()):
         with pytest.raises(NotFittedError):

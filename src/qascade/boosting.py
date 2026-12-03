@@ -1037,11 +1037,12 @@ class _BaseQNNBoost(BaseEstimator):
         True
         """
         check_is_fitted(self)
-        for stage in self.estimators_:
-            for learner in stage:
-                attach = getattr(learner, "attach", None)
-                if callable(attach):
-                    attach(estimator=estimator, pass_manager=pass_manager)
+        # New stages are clones of ``weak_learner``, so a warm-start fit needs it attached too.
+        fitted = (learner for stage in self.estimators_ for learner in stage)
+        for learner in (self.weak_learner, *fitted):
+            attach = getattr(learner, "attach", None)
+            if callable(attach):
+                attach(estimator=estimator, pass_manager=pass_manager)
         return self
 
     def save(self, path: str | PathLike[str]) -> None:
