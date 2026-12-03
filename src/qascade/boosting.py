@@ -349,7 +349,7 @@ class _BaseQNNBoost(BaseEstimator):
         return np.asarray(y, dtype=np.float64)
 
     def _make_loss(self) -> BaseLoss:
-        return get_loss(self.loss, classification=False)
+        raise NotImplementedError  # each booster builds its own loss
 
     # ------------------------------------------------------------------ learners
 
