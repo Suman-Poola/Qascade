@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests that run every Python code block in the README and the documentation, and a CI step
   that runs `examples/demo.py`.
 - README badges for the PyPI version, Python versions, CI status and licence.
+- `benchmarks/run.py`, which times the statevector engine and boosted fitting, with a
+  documentation page and a manually triggered CI workflow.
 
 ### Fixed
 
