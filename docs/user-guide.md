@@ -136,6 +136,25 @@ model = QNNRegressor(
 print(model.predict(X[:2]).shape)
 ```
 
+**ZZ and IQP feature maps.** `feature_map="zz"` is the ZZ map of Havlicek et al. and equals
+Qiskit's `zz_feature_map` (two repetitions, `"full"` entanglement) for the same inputs: `H` and
+`P(2 x_i)` on each qubit, then a ZZ interaction with angle `2 (pi - x_i)(pi - x_j)` for each
+pair. `feature_map="iqp"` applies `H`, `P(x_i)` and a ZZ phase `x_i x_j` per pair (one
+repetition). Both take at most one feature per qubit (more raises a `ValueError`), and the
+features pass through `input_scaling` first, so the products use the scaled angles. The
+products are computed before the circuit and bound as extra parameters, because the built-in
+simulator needs each gate angle to be affine in one parameter; a feature map declares such
+derived parameters with a picklable callable in `circuit.metadata["feature_transform"]`, which
+the learner applies in `fit` and `predict`. The derived parameters are reused at every
+re-upload, and the data still precedes the trainable gates, so batch collapse applies without
+re-uploading. For other options, wrap the function:
+`feature_map=partial(zz_feature_map, reps=1, entanglement="linear")`.
+
+```python
+model = QNNRegressor(n_qubits=2, feature_map="zz", max_iter=5, random_state=0).fit(X, y)
+print(model.predict(X[:2]).shape)
+```
+
 **Registering your own.** `register_ansatz(name, factory)` and `register_feature_map(name,
 factory)` make a circuit available by name. An ansatz factory is called as
 `factory(n_qubits) -> QuantumCircuit` (its parameters are the weights); a feature-map factory as
@@ -176,7 +195,7 @@ print(control.score(X, y), control.n_circuit_executions_)
 
 `qascade.learners.CircuitRegressor` trains any parameterised Qiskit circuit and can be passed as
 a `weak_learner`. `qascade.circuits` provides the building blocks (`angle_feature_map`,
-`qcnn_ansatz`, `hardware_efficient_ansatz`, `build_qcnn`).
+`zz_feature_map`, `iqp_feature_map`, `qcnn_ansatz`, `hardware_efficient_ansatz`, `build_qcnn`).
 
 ## Feature subspaces
 

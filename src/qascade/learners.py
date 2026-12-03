@@ -13,7 +13,10 @@ dropped before anything else, so they cost no circuit executions):
 
 1. **Inputs.** With ``input_scaling="minmax"`` each feature is mapped affinely to ``[0, pi]``
    using its minimum and maximum over the training rows (a constant feature maps to 0); the
-   scaled values are the feature-parameter angles. ``None`` uses the raw values as angles.
+   scaled values are the feature-parameter angles. ``None`` uses the raw values as angles. A
+   feature map with derived parameters (``"zz"``, ``"iqp"``) then turns the angles into its
+   parameter values (products of angles) with the ``metadata["feature_transform"]`` of its
+   circuit, identically in ``fit`` and ``predict``.
 2. **Target.** ``t_i = (y_i - mu) / scale`` with ``mu`` the weighted mean of ``y`` and
    ``scale = max_i |y_i - mu|`` (1 if that is 0), so ``t`` lies in ``[-1, 1]`` like an
    expectation value.
@@ -70,7 +73,9 @@ from qascade.circuits import (
     get_ansatz,
     get_feature_map,
     hardware_efficient_ansatz,
+    iqp_feature_map,
     qcnn_ansatz,
+    zz_feature_map,
 )
 from qascade.exceptions import NotSupportedError, QascadeError
 from qascade.execution import CompiledCircuit, ExpectationEngine, ResourceUsage, resolve_engine
@@ -453,6 +458,16 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         angles = (X - self._input_offset) * self._input_scale
         return np.clip(angles, 0.0, np.pi) if clip else angles
 
+    def _derive_parameters(self, angles: FloatArray) -> FloatArray:
+        """Feature-parameter values for scaled angles.
+
+        The identity unless the circuit declared ``metadata["feature_transform"]`` (a feature
+        map with derived parameters such as the products of ZZ maps). Learners pickled before
+        the hook existed have no attribute and behave as before.
+        """
+        transform = getattr(self, "_feature_transform", None)
+        return angles if transform is None else np.asarray(transform(angles), dtype=np.float64)
+
     def _get_compiled(self) -> CompiledCircuit:
         """Return the cached compiled circuit, recompiling after unpickling or deep copying."""
         if self._compiled is None:
@@ -546,6 +561,9 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         self._observable = observable
         self._parameters = (*features, *weights)
         self._n_feature_parameters = len(features)
+        # Derived feature parameters (ZZ and IQP maps): see ``_derive_parameters``.
+        self._feature_transform = (circuit.metadata or {}).get("feature_transform")
+        angles = self._derive_parameters(angles)
         self._backend_detached = False
         engine = resolve_engine(self.estimator, self.pass_manager, self.precision)
         compiled = engine.compile(circuit, observable, self._parameters)
@@ -616,7 +634,8 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         """
         check_is_fitted(self)
         X_arr = validate_data(self, X, reset=False, dtype=np.float64)
-        outputs = self._outputs(self._scale_inputs(X_arr, clip=self.clip_inputs))
+        angles = self._derive_parameters(self._scale_inputs(X_arr, clip=self.clip_inputs))
+        outputs = self._outputs(angles)
         slope, intercept = self.readout_
         return np.asarray(slope * outputs + intercept, dtype=np.float64)
 
@@ -822,10 +841,14 @@ class QNNRegressor(_BaseCircuitRegressor):
     share_weights : bool, default=True
         One parameter set per layer (True) or per block (False). Used by the ``"qcnn"``
         ansatz only; ``"hardware_efficient"`` raises ``ValueError`` at ``fit`` for False.
-    feature_map : "angle" or callable, default="angle"
+    feature_map : "angle", "zz", "iqp" or callable, default="angle"
         A name, or a callable ``(n_qubits, n_features) -> QuantumCircuit`` whose parameters
         are the features (their sorted order is the feature order, as for a
-        ``ParameterVector``).
+        ``ParameterVector``). A map with derived parameters (``"zz"`` and ``"iqp"``: products
+        of features) puts a callable in ``circuit.metadata["feature_transform"]`` that maps the
+        scaled ``(n, n_features)`` angles to the ``(n, n_parameters)`` parameter values; the
+        learner applies it when fitting and predicting. Pass
+        ``functools.partial(zz_feature_map, reps=1)`` to change a map's options.
     ansatz : "qcnn", "hardware_efficient" or callable, default="qcnn"
         A name (including names added with :func:`~qascade.circuits.register_ansatz`), or a
         callable ``(n_qubits) -> QuantumCircuit`` whose parameters are the weights. Its
@@ -984,9 +1007,12 @@ class QNNRegressor(_BaseCircuitRegressor):
     ) -> tuple[QuantumCircuit, tuple[Parameter, ...], tuple[Parameter, ...], SparsePauliOp]:
         n_qubits = int(self.n_qubits)
         make_map = get_feature_map(self.feature_map)
-        if make_map is angle_feature_map and n_features > n_qubits:
+        if make_map in (angle_feature_map, zz_feature_map, iqp_feature_map) and (
+            n_features > n_qubits
+        ):
+            kind = {angle_feature_map: "angle", zz_feature_map: "zz"}.get(make_map, "iqp")
             raise ValueError(
-                f"X has {n_features} features but the 'angle' feature map of a {n_qubits}-qubit "
+                f"X has {n_features} features but the {kind!r} feature map of a {n_qubits}-qubit "
                 f"QNNRegressor encodes at most {n_qubits} (feature_capacity). Use more qubits, "
                 "select features first, or boost it with QNNBoostRegressor, which gives each "
                 "stage a random subset of at most feature_capacity features."
@@ -1023,10 +1049,21 @@ class QNNRegressor(_BaseCircuitRegressor):
                 )
         features = tuple(feature_map.parameters)
         weights = tuple(ansatz.parameters)
-        if len(features) != n_features:
+        transform = (feature_map.metadata or {}).get("feature_transform")
+        expected = (
+            n_features
+            if transform is None
+            else int(np.asarray(transform(np.zeros((1, n_features)))).shape[1])
+        )
+        if len(features) != expected:
+            what = (
+                "exactly one parameter per feature"
+                if transform is None
+                else "as many parameters as its feature_transform returns columns"
+            )
             raise ValueError(
                 f"feature_map returned a circuit with {len(features)} parameters for "
-                f"{n_features} features; it must have exactly one parameter per feature."
+                f"{n_features} features; it must have {what}."
             )
         clash = {p.name for p in features} & {p.name for p in weights}
         if clash:
@@ -1035,5 +1072,7 @@ class QNNRegressor(_BaseCircuitRegressor):
                 "names (e.g. prefixes 'x' and 'w')."
             )
         circuit = _compose_with_reuploading(feature_map, ansatz, int(self.reuploading))
+        if transform is not None:
+            circuit.metadata = {**(circuit.metadata or {}), "feature_transform": transform}
         observable = _default_observable(ansatz) if self.observable is None else self.observable
         return circuit, features, weights, observable

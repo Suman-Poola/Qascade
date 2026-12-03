@@ -66,25 +66,31 @@ weights are recommended.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from math import pi
 from numbers import Integral, Real
 from typing import Any
 
+import numpy as np
+from numpy.typing import NDArray
 from qiskit.circuit import Parameter, ParameterExpression, ParameterVector, QuantumCircuit
 from qiskit.quantum_info import SparsePauliOp
 
 __all__ = [
+    "PairwiseProducts",
     "angle_feature_map",
     "build_qcnn",
     "conv_block",
     "get_ansatz",
     "get_feature_map",
     "hardware_efficient_ansatz",
+    "iqp_feature_map",
     "pool_block",
     "qcnn_ansatz",
     "readout_observable",
     "register_ansatz",
     "register_feature_map",
+    "zz_feature_map",
 ]
 
 _AXES = ("rx", "ry", "rz")
@@ -582,6 +588,222 @@ def hardware_efficient_ansatz(
 
 
 # --------------------------------------------------------------------------------------------
+# derived-feature maps (ZZ and IQP)
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PairwiseProducts:
+    """Derived feature parameters: the features followed by one product per qubit pair.
+
+    A feature map whose gate angles are not affine in a single feature (the ZZ and IQP maps)
+    declares its derived parameters by putting an instance of this class, or any picklable
+    callable with the same signature, in ``circuit.metadata["feature_transform"]``. Learners
+    call it on the scaled feature angles before binding them to the circuit, when fitting and
+    when predicting, so every gate angle stays affine in one circuit parameter.
+
+    Parameters
+    ----------
+    n_features : int
+        Number of input features (columns of the argument).
+    pairs : tuple of (int, int)
+        Feature index pairs ``(i, j)``, one derived parameter each, in order.
+    kind : {"zz", "iqp"}, default="zz"
+        ``"zz"`` computes ``(pi - x_i) * (pi - x_j)`` and ``"iqp"`` computes ``x_i * x_j``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> PairwiseProducts(2, ((0, 1),), "iqp")(np.array([[2.0, 3.0]])).tolist()
+    [[2.0, 3.0, 6.0]]
+    """
+
+    n_features: int
+    pairs: tuple[tuple[int, int], ...]
+    kind: str = "zz"
+
+    def __call__(self, angles: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Map ``(n, n_features)`` angles to ``(n, n_features + len(pairs))`` parameter values."""
+        angles = np.asarray(angles, dtype=np.float64)
+        out = np.empty((angles.shape[0], self.n_features + len(self.pairs)), dtype=np.float64)
+        out[:, : self.n_features] = angles
+        for k, (i, j) in enumerate(self.pairs):
+            if self.kind == "zz":
+                out[:, self.n_features + k] = (pi - angles[:, i]) * (pi - angles[:, j])
+            else:
+                out[:, self.n_features + k] = angles[:, i] * angles[:, j]
+        return out
+
+
+def _pairwise_map(
+    name: str,
+    kind: str,
+    n_qubits: int,
+    n_features: int | None,
+    reps: int,
+    entanglement: str,
+    parameter_prefix: str,
+) -> QuantumCircuit:
+    """Shared builder of the ZZ and IQP maps (see :func:`zz_feature_map`)."""
+    n_qubits = _check_int(n_qubits, "n_qubits", 1)
+    n_features = n_qubits if n_features is None else _check_int(n_features, "n_features", 1)
+    reps = _check_int(reps, "reps", 1)
+    parameter_prefix = _check_prefix(parameter_prefix, "parameter_prefix")
+    if not isinstance(entanglement, str):
+        raise TypeError(f"entanglement must be a string, got {type(entanglement).__name__}.")
+    if entanglement not in _ENTANGLEMENTS:
+        raise ValueError(
+            f"Unknown entanglement {entanglement!r}; allowed values are {_ENTANGLEMENTS}."
+        )
+    if n_features > n_qubits:
+        raise ValueError(
+            f"n_features={n_features} is too many for the {name!r} feature map on "
+            f"n_qubits={n_qubits}: it encodes one feature per qubit. Use more qubits or select "
+            "features first."
+        )
+    pairs = tuple(_entangler_pairs(n_features, entanglement))
+    params = ParameterVector(parameter_prefix, n_features + len(pairs))
+    circuit = QuantumCircuit(n_qubits, name=name)
+    scale = 2.0 if kind == "zz" else 1.0
+    for _ in range(reps):
+        for q in range(n_features):
+            circuit.h(q)
+            circuit.p(scale * params[q], q)
+        for k, (i, j) in enumerate(pairs):
+            circuit.cx(i, j)
+            circuit.p(scale * params[n_features + k], j)
+            circuit.cx(i, j)
+    circuit.metadata = {
+        "feature_transform": PairwiseProducts(n_features, pairs, kind),
+        "reps": reps,
+        "entanglement": entanglement,
+    }
+    return circuit
+
+
+def zz_feature_map(
+    n_qubits: int,
+    n_features: int | None = None,
+    *,
+    reps: int = 2,
+    entanglement: str = "full",
+    parameter_prefix: str = "x",
+) -> QuantumCircuit:
+    """ZZ feature map of Havlicek et al. (2019), as in Qiskit's ``zz_feature_map``.
+
+    Each of ``reps`` repetitions applies ``H`` and ``P(2 * x_i)`` on every feature qubit, then
+    for each entangling pair ``(i, j)`` the gates ``CX(i, j)``, ``P(2 * z_ij)`` on ``j`` and
+    ``CX(i, j)``, where ``z_ij = (pi - x_i) * (pi - x_j)``. With the same input values this is
+    Qiskit's ``zz_feature_map(n_qubits, reps=reps, entanglement=entanglement)`` (Qiskit's
+    default data map; its entanglement ``"circular"`` is ``"ring"`` here). The only difference
+    is how the parameters are held: the product ``z_ij`` is a circuit parameter computed
+    *before* the circuit, because the built-in simulator needs every angle to be affine in one
+    parameter. The parameters are one :class:`~qiskit.circuit.ParameterVector`: the
+    ``n_features`` inputs ``x[0..n_features-1]`` and then the ``z_ij`` in pair order, each
+    reused in every repetition. ``circuit.metadata["feature_transform"]`` is a
+    :class:`PairwiseProducts` that computes all of them from the features; learners apply it
+    automatically. Feature ``i`` lives on qubit ``i``; qubits at or beyond ``n_features`` stay
+    in ``|0>``.
+
+    With ``input_scaling="minmax"`` a learner passes features in ``[0, pi]``, so ``pi - x_i``
+    is also in ``[0, pi]``.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 1.
+    n_features : int or None, default=None
+        Number of features, at most ``n_qubits``; ``None`` means ``n_qubits``.
+    reps : int, default=2
+        Repetitions of the encoding block, at least 1.
+    entanglement : {"linear", "ring", "full"}, default="full"
+        Which feature pairs get a ZZ interaction. ``"full"`` is Qiskit's default.
+    parameter_prefix : str, default="x"
+        Name of the :class:`~qiskit.circuit.ParameterVector`.
+
+    Returns
+    -------
+    QuantumCircuit
+        Circuit with ``n_features + n_pairs`` parameters.
+
+    Raises
+    ------
+    TypeError
+        If an argument has the wrong type.
+    ValueError
+        If ``n_qubits < 1``, ``reps < 1``, ``entanglement`` is unknown or there are more
+        features than qubits.
+
+    Examples
+    --------
+    >>> qc = zz_feature_map(3, reps=1, entanglement="linear")
+    >>> qc.num_parameters, qc.count_ops()["cx"]
+    (5, 4)
+    """
+    return _pairwise_map(
+        "zz_feature_map", "zz", n_qubits, n_features, reps, entanglement, parameter_prefix
+    )
+
+
+def iqp_feature_map(
+    n_qubits: int,
+    n_features: int | None = None,
+    *,
+    reps: int = 1,
+    entanglement: str = "full",
+    parameter_prefix: str = "x",
+) -> QuantumCircuit:
+    """IQP-style feature map: ``H`` then diagonal ``Z`` and ``ZZ`` phases (Havlicek et al.).
+
+    Each of ``reps`` repetitions applies ``H`` and ``P(x_i)`` on every feature qubit, then for
+    each entangling pair ``(i, j)`` the gates ``CX(i, j)``, ``P(x_i * x_j)`` on ``j`` and
+    ``CX(i, j)``. A repetition is ``D(x) H^{n}`` with the diagonal
+    ``D(x) = exp(i * sum_i x_i (1 - Z_i) / 2 + i * sum_(i,j) x_i x_j (1 - Z_i Z_j) / 2)`` on the
+    feature qubits: angles ``x_i`` and ``x_i * x_j``, where the ZZ map uses ``2 x_i`` and
+    ``2 (pi - x_i) (pi - x_j)``. Qiskit's ``IQP`` circuit is a different object (built from a
+    fixed integer matrix), so there is no Qiskit counterpart to compare with. As in
+    :func:`zz_feature_map`, the products are parameters computed before the circuit by
+    ``circuit.metadata["feature_transform"]`` (a :class:`PairwiseProducts` of kind ``"iqp"``);
+    the parameters are ``x[0..n_features-1]`` followed by the products in pair order.
+
+    Parameters
+    ----------
+    n_qubits : int
+        Number of qubits, at least 1.
+    n_features : int or None, default=None
+        Number of features, at most ``n_qubits``; ``None`` means ``n_qubits``.
+    reps : int, default=1
+        Repetitions of the encoding block, at least 1.
+    entanglement : {"linear", "ring", "full"}, default="full"
+        Which feature pairs get a ZZ phase.
+    parameter_prefix : str, default="x"
+        Name of the :class:`~qiskit.circuit.ParameterVector`.
+
+    Returns
+    -------
+    QuantumCircuit
+        Circuit with ``n_features + n_pairs`` parameters.
+
+    Raises
+    ------
+    TypeError
+        If an argument has the wrong type.
+    ValueError
+        If ``n_qubits < 1``, ``reps < 1``, ``entanglement`` is unknown or there are more
+        features than qubits.
+
+    Examples
+    --------
+    >>> qc = iqp_feature_map(3, entanglement="linear")
+    >>> qc.num_parameters, qc.count_ops()["h"]
+    (5, 3)
+    """
+    return _pairwise_map(
+        "iqp_feature_map", "iqp", n_qubits, n_features, reps, entanglement, parameter_prefix
+    )
+
+
+# --------------------------------------------------------------------------------------------
 # observables and composition
 # --------------------------------------------------------------------------------------------
 
@@ -695,7 +917,11 @@ def build_qcnn(
 # registries
 # --------------------------------------------------------------------------------------------
 
-_FEATURE_MAPS: dict[str, Callable[..., QuantumCircuit]] = {"angle": angle_feature_map}
+_FEATURE_MAPS: dict[str, Callable[..., QuantumCircuit]] = {
+    "angle": angle_feature_map,
+    "zz": zz_feature_map,
+    "iqp": iqp_feature_map,
+}
 _ANSATZE: dict[str, Callable[..., QuantumCircuit]] = {
     "qcnn": qcnn_ansatz,
     "hardware_efficient": hardware_efficient_ansatz,
@@ -728,8 +954,8 @@ def get_feature_map(
     Parameters
     ----------
     name_or_callable : str or callable
-        ``"angle"`` (case-insensitive), a name added with :func:`register_feature_map`, or a
-        callable
+        ``"angle"``, ``"zz"`` or ``"iqp"`` (case-insensitive), a name added with
+        :func:`register_feature_map`, or a callable
         ``(n_qubits, n_features) -> QuantumCircuit`` which is returned unchanged.
 
     Returns
@@ -827,7 +1053,9 @@ def register_feature_map(
         parameters are exactly the ``n_features`` features (their sorted order is the feature
         order, as for a :class:`~qiskit.circuit.ParameterVector`). For the built-in simulator
         every angle must be affine in one parameter, so compute products of features before
-        the circuit rather than inside a gate angle.
+        the circuit: put a picklable callable mapping the ``(n, n_features)`` scaled angles to
+        the ``(n, n_parameters)`` parameter values in ``circuit.metadata["feature_transform"]``
+        (see :class:`PairwiseProducts` and :func:`zz_feature_map`).
     overwrite : bool, default=False
         Replace an earlier registration of ``name``. Built-in names can never be replaced.
 

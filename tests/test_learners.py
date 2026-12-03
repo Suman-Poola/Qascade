@@ -1013,3 +1013,159 @@ def test_clone_and_grid_search_over_ansatz_and_reuploading() -> None:
     ):
         assert bool(np.isnan(s)) == (p["ansatz"] == "qcnn" and p["reuploading"] == 2)
     assert search.best_params_["ansatz"] in {"qcnn", "hardware_efficient"}
+
+
+# --------------------------------------------------------------------------------------------
+# ZZ and IQP feature maps (derived feature parameters)
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("feature_map", ["zz", "iqp"])
+@pytest.mark.parametrize("ansatz", ["qcnn", "hardware_efficient"])
+@pytest.mark.parametrize("input_scaling", ["minmax", None])
+def test_pairwise_feature_maps_fit_and_predict(
+    feature_map: str, ansatz: str, input_scaling: str | None
+) -> None:
+    X, y = data_2d(30)
+    model = QNNRegressor(
+        n_qubits=3,
+        feature_map=feature_map,
+        ansatz=ansatz,
+        depth=1 if ansatz == "hardware_efficient" else None,
+        input_scaling=input_scaling,
+        max_iter=15,
+        random_state=0,
+    ).fit(X, y)
+    assert model._n_feature_parameters == 2 + 1  # two features and their product
+    pred = model.predict(X)
+    assert pred.shape == (30,)
+    assert np.all(np.isfinite(pred))
+    assert np.mean((pred - y) ** 2) < mse_of_mean(y)
+    assert model.feature_capacity == 3
+
+
+def test_pairwise_feature_map_uses_scaled_products() -> None:
+    X, y = data_2d(20)
+    model = QNNRegressor(n_qubits=2, feature_map="zz", max_iter=1, random_state=0).fit(X, y)
+    scaled = model._scale_inputs(X[:4])
+    derived = model._derive_parameters(scaled)
+    np.testing.assert_allclose(derived[:, 2], (np.pi - scaled[:, 0]) * (np.pi - scaled[:, 1]))
+    # predict agrees with evaluating the circuit by hand at the derived values.
+    compiled = model._get_compiled()
+    values = np.column_stack([derived, np.tile(model.weights_, (4, 1))])
+    out = compiled.expectation(values)
+    slope, intercept = model.readout_
+    np.testing.assert_allclose(model.predict(X[:4]), slope * out + intercept)
+
+
+def test_pairwise_feature_map_with_reuploading_reuses_derived_parameters() -> None:
+    X, y = data_2d(24)
+    model = QNNRegressor(
+        n_qubits=2,
+        feature_map="iqp",
+        ansatz="hardware_efficient",
+        depth=2,
+        reuploading=2,
+        max_iter=10,
+        random_state=0,
+    ).fit(X, y)
+    circuit = model._circuit
+    assert len(circuit.parameters) == 3 + 3 * 2 * 2
+    assert circuit.count_ops()["h"] == 2 * 2  # the map is applied twice
+    assert "feature_transform" in circuit.metadata
+    assert np.mean((model.predict(X) - y) ** 2) < mse_of_mean(y)
+
+
+def test_pairwise_feature_map_batch_collapse_gradient_matches_per_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The data part still precedes every trainable gate, so batch collapse applies.
+    qnn = QNNRegressor(n_qubits=3, feature_map="zz")
+    qc, x, w, obs = qnn._build(3)
+    transform = qc.metadata["feature_transform"]
+    compiled = StatevectorEngine().compile(qc, obs, (*x, *w))
+    rng = np.random.default_rng(1)
+    rows = 40
+    angles = transform(rng.uniform(0.0, np.pi, size=(rows, 3)))
+    target = rng.uniform(-1.0, 1.0, size=rows)
+    objective = _WeightedMSE(compiled, angles, target, np.ones(rows), None, rng)
+    weights = rng.uniform(-np.pi, np.pi, size=len(w))
+    values = objective._values(weights)
+    position, needed = compiled._needed(tuple(objective.wrt))
+    assert compiled._can_collapse(values, position, needed, _statevector._constant_columns(values))
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 0.0)
+    value, gradient = objective.value_and_gradient(weights)
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 1e18)
+    value_rows, gradient_rows = objective.value_and_gradient(weights)
+    assert value == pytest.approx(value_rows, abs=1e-12)
+    np.testing.assert_allclose(gradient, gradient_rows, rtol=0, atol=1e-10)
+    eps = 1e-6
+    numeric = np.array(
+        [
+            (objective.value(weights + eps * e) - objective.value(weights - eps * e)) / (2 * eps)
+            for e in np.eye(len(w))
+        ]
+    )
+    np.testing.assert_allclose(gradient, numeric, rtol=1e-5, atol=1e-7)
+
+
+def test_pairwise_feature_map_pickle_round_trip() -> None:
+    X, y = data_2d(24)
+    model = QNNRegressor(n_qubits=3, feature_map="zz", max_iter=5, random_state=0).fit(X, y)
+    loaded = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(loaded.predict(X), model.predict(X))
+    assert loaded._feature_transform == model._feature_transform
+
+
+def test_angle_feature_map_has_no_transform_and_is_unchanged() -> None:
+    X, y = data_2d(24)
+    model = QNNRegressor(n_qubits=3, max_iter=6, random_state=0).fit(X, y)
+    assert model._feature_transform is None
+    assert "feature_transform" not in model._circuit.metadata
+    assert model._n_feature_parameters == 2
+    # A pickle from before the hook has no attribute and predicts as before.
+    expected = model.predict(X)
+    del model._feature_transform
+    np.testing.assert_array_equal(model.predict(X), expected)
+
+
+def test_pairwise_feature_map_errors_and_options() -> None:
+    from functools import partial
+
+    from qascade.circuits import zz_feature_map
+
+    X = np.random.default_rng(0).uniform(size=(10, 4))
+    y = X.sum(axis=1)
+    with pytest.raises(ValueError, match="'zz' feature map of a 3-qubit"):
+        QNNRegressor(n_qubits=3, feature_map="zz", max_iter=1).fit(X, y)
+    with pytest.raises(ValueError, match="'iqp' feature map of a 3-qubit"):
+        QNNRegressor(n_qubits=3, feature_map="iqp", max_iter=1).fit(X, y)
+    # Options through functools.partial; a transform whose width disagrees is rejected.
+    fm = partial(zz_feature_map, reps=1, entanglement="linear")
+    model = QNNRegressor(n_qubits=4, feature_map=fm, max_iter=2, random_state=0).fit(X, y)
+    assert model._circuit.count_ops()["h"] == 4
+    pickle.loads(pickle.dumps(model)).predict(X)
+
+    def bad_map(n_qubits: int, n_features: int) -> QuantumCircuit:
+        qc = zz_feature_map(n_qubits, n_features)
+        qc.metadata = {"feature_transform": lambda a: a}
+        return qc
+
+    with pytest.raises(ValueError, match="as many parameters as its feature_transform"):
+        QNNRegressor(n_qubits=3, feature_map=bad_map, max_iter=1).fit(X[:, :3], y)
+
+
+def test_clone_and_grid_search_over_pairwise_feature_maps() -> None:
+    from sklearn.model_selection import GridSearchCV
+
+    model = QNNRegressor(n_qubits=2, feature_map="zz")
+    assert clone(model).get_params() == model.get_params()
+    X, y = data_2d(24)
+    search = GridSearchCV(
+        QNNRegressor(n_qubits=2, max_iter=3, random_state=0),
+        {"feature_map": ["angle", "zz", "iqp"]},
+        cv=2,
+    )
+    search.fit(X, y)
+    assert len(search.cv_results_["params"]) == 3
+    assert not np.isnan(search.cv_results_["mean_test_score"]).any()

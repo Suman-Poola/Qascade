@@ -20,11 +20,13 @@ from qascade.circuits import (
     get_ansatz,
     get_feature_map,
     hardware_efficient_ansatz,
+    iqp_feature_map,
     pool_block,
     qcnn_ansatz,
     readout_observable,
     register_ansatz,
     register_feature_map,
+    zz_feature_map,
 )
 
 # ------------------------------------------------------------------------------------------
@@ -633,8 +635,8 @@ def test_registries() -> None:
 
     assert get_ansatz(custom) is custom
     assert get_feature_map(custom) is custom
-    with pytest.raises(ValueError, match=r"Unknown feature map 'zz'.*'angle'"):
-        get_feature_map("zz")
+    with pytest.raises(ValueError, match=r"Unknown feature map 'rbf'.*'angle'"):
+        get_feature_map("rbf")
     with pytest.raises(ValueError, match=r"Unknown ansatz 'mera'.*'qcnn'"):
         get_ansatz("mera")
     with pytest.raises(TypeError, match="name or a callable"):
@@ -838,3 +840,114 @@ def test_compose_with_reuploading_places_the_map() -> None:
         circuits._compose_with_reuploading(fm, ansatz, 4)
     with pytest.raises(ValueError, match="'qcnn' ansatz does not support"):
         circuits._compose_with_reuploading(fm, qcnn_ansatz(2), 2)
+
+
+# ------------------------------------------------------------------------------------------
+# ZZ and IQP feature maps (derived parameters)
+# ------------------------------------------------------------------------------------------
+
+
+def _bound(qc: QuantumCircuit, features: np.ndarray) -> QuantumCircuit:
+    values = qc.metadata["feature_transform"](features[None, :])[0]
+    return qc.assign_parameters(dict(zip(qc.parameters, values, strict=True)))
+
+
+def test_zz_feature_map_structure() -> None:
+    qc = zz_feature_map(3, reps=2, entanglement="linear")
+    assert qc.num_parameters == 3 + 2
+    assert qc.count_ops() == {"h": 6, "p": 6 + 4, "cx": 8}
+    assert [p.name for p in qc.parameters] == [f"x[{i}]" for i in range(5)]
+    assert qc.metadata["feature_transform"].pairs == ((0, 1), (1, 2))
+    assert zz_feature_map(4, 2, entanglement="full").num_parameters == 3
+    assert zz_feature_map(4, entanglement="full").num_parameters == 4 + 6
+    assert zz_feature_map(3, entanglement="ring").metadata["feature_transform"].pairs == (
+        (0, 1),
+        (1, 2),
+        (2, 0),
+    )
+    one = zz_feature_map(1)
+    assert one.num_parameters == 1
+    assert "cx" not in one.count_ops()
+    # Fewer features than qubits: the other qubits stay idle.
+    assert zz_feature_map(4, 2, reps=1).count_ops() == {"h": 2, "p": 3, "cx": 2}
+
+
+@pytest.mark.parametrize("entanglement", ["linear", "ring", "full"])
+@pytest.mark.parametrize("reps", [1, 2])
+def test_zz_feature_map_matches_qiskit(entanglement: str, reps: int) -> None:
+    from qiskit.circuit.library import zz_feature_map as qiskit_zz
+
+    x = np.array([0.3, 1.1, 2.0, -0.7])
+    qiskit_entanglement = "circular" if entanglement == "ring" else entanglement
+    ours = _bound(zz_feature_map(4, reps=reps, entanglement=entanglement), x)
+    theirs = qiskit_zz(4, reps=reps, entanglement=qiskit_entanglement)
+    theirs = theirs.assign_parameters(dict(zip(theirs.parameters, x, strict=True)))
+    np.testing.assert_allclose(Statevector(ours).data, Statevector(theirs).data, atol=1e-12)
+
+
+@pytest.mark.parametrize("entanglement", ["linear", "full"])
+def test_iqp_feature_map_matches_diagonal_formula(entanglement: str) -> None:
+    n = 3
+    x = np.array([0.4, 1.3, 2.2])
+    qc = iqp_feature_map(n, reps=1, entanglement=entanglement)
+    pairs = qc.metadata["feature_transform"].pairs
+    assert qc.count_ops() == {"h": 3, "p": 3 + len(pairs), "cx": 2 * len(pairs)}
+    state = Statevector(_bound(qc, x)).data
+    expected = np.zeros(2**n, dtype=complex)
+    for index in range(2**n):
+        bits = [(index >> q) & 1 for q in range(n)]  # little endian: qubit q is bit q
+        phase = sum(x[q] * bits[q] for q in range(n))
+        phase += sum(x[i] * x[j] * (bits[i] ^ bits[j]) for i, j in pairs)
+        expected[index] = np.exp(1j * phase) / np.sqrt(2**n)
+    np.testing.assert_allclose(state, expected, atol=1e-12)
+
+
+def test_pairwise_products_values_and_pickle() -> None:
+    import pickle
+
+    angles = np.array([[0.5, 1.0, 2.0], [0.0, 3.0, 1.0]])
+    zz = zz_feature_map(3, entanglement="linear").metadata["feature_transform"]
+    out = zz(angles)
+    assert out.shape == (2, 5)
+    np.testing.assert_array_equal(out[:, :3], angles)
+    np.testing.assert_allclose(out[:, 3], (pi - angles[:, 0]) * (pi - angles[:, 1]))
+    np.testing.assert_allclose(out[:, 4], (pi - angles[:, 1]) * (pi - angles[:, 2]))
+    iqp = iqp_feature_map(3, entanglement="linear").metadata["feature_transform"]
+    np.testing.assert_allclose(iqp(angles)[:, 3:], angles[:, [0, 1]] * angles[:, [1, 2]])
+    assert pickle.loads(pickle.dumps(zz)) == zz
+
+
+@pytest.mark.parametrize("make", [zz_feature_map, iqp_feature_map])
+def test_pairwise_maps_match_statevector_and_gradient(make: Any) -> None:
+    feature_map = make(3, entanglement="full")
+    ansatz = hardware_efficient_ansatz(3, depth=2)
+    qc = circuits._compose_with_reuploading(feature_map, ansatz, 1)
+    _check_values_and_gradients(qc, list(feature_map.parameters), list(ansatz.parameters))
+    qc = circuits._compose_with_reuploading(feature_map, ansatz, 2)
+    _check_values_and_gradients(qc, list(feature_map.parameters), list(ansatz.parameters))
+
+
+def test_pairwise_maps_are_registered() -> None:
+    assert get_feature_map("zz") is zz_feature_map
+    assert get_feature_map(" IQP ") is iqp_feature_map
+    for name in ("zz", "iqp"):
+        with pytest.raises(ValueError, match="built-in feature map"):
+            register_feature_map(name, angle_feature_map, overwrite=True)
+
+
+@pytest.mark.parametrize("make", [zz_feature_map, iqp_feature_map])
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"n_qubits": 0}, ValueError, "n_qubits must be at least 1"),
+        ({"n_qubits": 2, "n_features": 3}, ValueError, "one feature per qubit"),
+        ({"n_qubits": 2, "reps": 0}, ValueError, "reps must be at least 1"),
+        ({"n_qubits": 2, "entanglement": "star"}, ValueError, "Unknown entanglement"),
+        ({"n_qubits": 2, "entanglement": 1}, TypeError, "entanglement must be a string"),
+        ({"n_qubits": 2, "reps": 1.5}, TypeError, "reps must be an integer"),
+        ({"n_qubits": 2, "parameter_prefix": ""}, ValueError, "non-empty"),
+    ],
+)
+def test_pairwise_map_errors(make: Any, kwargs: dict[str, Any], error: type, match: str) -> None:
+    with pytest.raises(error, match=match):
+        make(**kwargs)
