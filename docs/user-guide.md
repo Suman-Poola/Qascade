@@ -559,6 +559,40 @@ Practical notes:
   `Batch` as above, which Qiskit documents as the faster way to run them. The built-in engine
   gives the same results for any `n_jobs`.
 
+## PennyLane and Cirq engines
+
+Two more engines sit behind the same interface and give access to those frameworks'
+simulators and devices. Install them with `pip install "qascade[pennylane]"` or
+`pip install "qascade[cirq]"`. Qascade builds the circuit with Qiskit as always and converts it
+at the engine boundary, so the QCNN builders and the boosters do not change. Pass an engine as
+the learner's `estimator`:
+
+- `PennyLaneEngine(device)` runs the circuit on any PennyLane device, such as
+  `qml.device("default.qubit")` or `qml.device("lightning.qubit", wires=n)`. A device with a
+  finite number of shots gives estimates, and the engine then reports `exact=False`.
+- `CirqEngine(simulator=None)` runs it on a Cirq simulator, by default `cirq.Simulator` in
+  double precision. Any `cirq.SimulatesExpectationValues` works, for example `qsimcirq`'s
+  simulator.
+
+Gradients use the same batched parameter shift as the primitives engine, so the same gates are
+needed (fixed gates and the Pauli rotations, with affine angles), and circuit-execution counts
+are identical to the other engines. `max_batch_size` limits the parameter sets per call. Like an
+Estimator, an engine is not pickled with a model: call `attach(estimator=...)` after loading.
+
+<!-- docs-test: skip -->
+```python
+import pennylane as qml
+from sklearn.datasets import make_regression
+from qascade import QNNBoostRegressor, QNNRegressor
+from qascade.execution import CirqEngine, PennyLaneEngine
+
+X, y = make_regression(30, n_features=2, noise=0.1, random_state=0)
+for engine in (PennyLaneEngine(qml.device("default.qubit")), CirqEngine()):
+    learner = QNNRegressor(n_qubits=2, max_iter=3, estimator=engine)
+    reg = QNNBoostRegressor(weak_learner=learner, n_estimators=2, random_state=0).fit(X, y)
+    print(type(engine).__name__, reg.n_circuit_executions_)
+```
+
 ## Saving and loading
 
 ```python

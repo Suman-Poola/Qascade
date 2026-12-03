@@ -14,7 +14,7 @@ modules are public:
 | `qascade.circuits` | `PairwiseProducts`, `angle_feature_map`, `build_qcnn`, `conv_block`, `get_ansatz`, `get_feature_map`, `hardware_efficient_ansatz`, `iqp_feature_map`, `pool_block`, `qcnn_ansatz`, `readout_observable`, `register_ansatz`, `register_feature_map`, `zz_feature_map` |
 | `qascade.losses` | `AbsoluteError`, `BaseLoss`, `CustomLoss`, `HuberLoss`, `LogLoss`, `MultinomialLoss`, `PoissonLoss`, `QuantileLoss`, `SquaredError`, `get_loss` |
 | `qascade.optimizers` | `SPSA`, `Adam`, `BaseOptimizer`, `OptimizerResult`, `ScipyOptimizer`, `SequentialMinimizer`, `get_optimizer` |
-| `qascade.execution` | `CompiledCircuit`, `ExpectationEngine`, `PrimitiveEngine`, `ResourceUsage`, `StatevectorEngine`, `clear_transpile_cache`, `resolve_engine` |
+| `qascade.execution` | `CirqEngine`, `CompiledCircuit`, `ExpectationEngine`, `PennyLaneEngine`, `PrimitiveEngine`, `ResourceUsage`, `StatevectorEngine`, `clear_transpile_cache`, `resolve_engine` |
 | `qascade.serialization` | `FORMAT_VERSION`, `load_model`, `save_model` |
 | `qascade.exceptions` | `BudgetExceededError`, `NotSupportedError`, `QascadeError` |
 

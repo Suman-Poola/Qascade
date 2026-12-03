@@ -1,9 +1,14 @@
 """Execution engines: expectation values and gradients of parameterised circuits.
 
-Two engines share one interface (:class:`ExpectationEngine` -> :class:`CompiledCircuit`):
+Four engines share one interface (:class:`ExpectationEngine` -> :class:`CompiledCircuit`):
 
-- :class:`StatevectorEngine`, a built-in exact NumPy simulator with adjoint gradients, and
-- :class:`PrimitiveEngine`, any Qiskit ``BaseEstimatorV2`` with batched parameter shift.
+- :class:`StatevectorEngine`, a built-in exact NumPy simulator with adjoint gradients,
+- :class:`PrimitiveEngine`, any Qiskit ``BaseEstimatorV2`` with batched parameter shift,
+- :class:`PennyLaneEngine`, any PennyLane device (needs ``pip install qascade[pennylane]``), and
+- :class:`CirqEngine`, any Cirq simulator (needs ``pip install qascade[cirq]``).
+
+The last two convert the circuit at the engine boundary and import their framework only when
+used, so ``import qascade`` never needs PennyLane or Cirq.
 
 Both count resources in the same hardware-equivalent unit (:class:`ResourceUsage`).
 """
@@ -14,12 +19,16 @@ from qiskit.primitives import BaseEstimatorV2
 
 from qascade._typing import PassManagerLike
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, ResourceUsage
+from qascade.execution._cirq import CirqEngine
+from qascade.execution._pennylane import PennyLaneEngine
 from qascade.execution._primitive import PrimitiveEngine, clear_transpile_cache
 from qascade.execution._statevector import StatevectorEngine
 
 __all__ = [
+    "CirqEngine",
     "CompiledCircuit",
     "ExpectationEngine",
+    "PennyLaneEngine",
     "PrimitiveEngine",
     "ResourceUsage",
     "StatevectorEngine",

@@ -24,12 +24,12 @@ from qascade.execution._analysis import (
     check_observables,
     count_measurement_bases,
 )
-from qascade.execution._base import CompiledCircuit, ExpectationEngine, _positive_int
+from qascade.execution._base import ExpectationEngine, _positive_int
+from qascade.execution._shift import _ShiftRuleCompiledCircuit
 
 __all__ = ["PrimitiveCompiledCircuit", "PrimitiveEngine"]
 
 _Float = NDArray[np.float64]
-_SHIFT = 0.5 * math.pi
 #: Name of the internal parameter vector, one element per rotation occurrence.
 INTERNAL_PREFIX = "_qascade_theta"
 
@@ -198,7 +198,7 @@ def _rewrite(circuit: Any, analysis: CircuitAnalysis) -> tuple[Any, Any]:
     return rewritten, theta
 
 
-class PrimitiveCompiledCircuit(CompiledCircuit):
+class PrimitiveCompiledCircuit(_ShiftRuleCompiledCircuit):
     """A circuit compiled for :class:`PrimitiveEngine`.
 
     Use :meth:`PrimitiveEngine.compile` to create one.
@@ -232,22 +232,13 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
         analysis = analyze_circuit(circuit, parameters)
         checked, n_outputs = check_observables(observable, analysis.num_qubits)
         super().__init__(
-            analysis.parameters,
-            analysis.shift_counts,
-            n_outputs,
-            1 if n_outputs is None else count_measurement_bases(checked),
+            analysis, n_outputs, 1 if n_outputs is None else count_measurement_bases(checked)
         )
         self._engine = engine
         self.circuit = circuit
         self.observables = checked
         self.observable = checked[0] if n_outputs is None else checked
         blocker = analysis.gradient_blocker
-        self._gradient_reason: str | None = None if blocker is None else blocker.reason
-
-        rotations = analysis.rotations
-        self._columns = np.array([r.parameter_index for r in rotations], dtype=np.intp)
-        self._slopes = np.array([r.coefficient for r in rotations], dtype=np.float64)
-        self._offsets = np.array([r.offset for r in rotations], dtype=np.float64)
 
         if blocker is None:
             target, theta = _rewrite(circuit, analysis)
@@ -287,27 +278,6 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
                 )
             isa_columns.append(source_names[parameter.name])
         self._isa_columns = np.array(isa_columns, dtype=np.intp)
-
-    @property
-    def supports_gradient(self) -> bool:
-        """Whether every parameter-dependent gate is a shift-compatible Pauli rotation."""
-        return self._gradient_reason is None
-
-    def _gradient_unsupported_message(self) -> str:
-        names = ", ".join(ROTATION_GATES)
-        return (
-            f"Parameter-shift gradients are not available: {self._gradient_reason}. Use "
-            "optimizer='spsa' (gradient-free), or decompose the gate into fixed gates and the "
-            f"Pauli rotations {names} with angles a*p + b in a single parameter, e.g. "
-            "qiskit.transpile(circuit, basis_gates=['rx', 'ry', 'rz', 'cx'])."
-        )
-
-    def _internal(self, values: _Float) -> _Float:
-        """Map user values (n, P) to internal per-occurrence angles (n, R)."""
-        return values[:, self._columns] * self._slopes + self._offsets
-
-    def _source(self, values: _Float) -> _Float:
-        return self._internal(values) if self.supports_gradient else values
 
     def _run(self, source_rows: _Float) -> _Float:
         """Evaluate the expectation for each row of source values, chunked into PUBs.
@@ -355,39 +325,6 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
             evs = flat.reshape(size, -1) if multi else flat
             results.append(evs)
         return np.concatenate(results)
-
-    def _expectation(self, values: _Float) -> _Float:
-        return self._run(self._source(values))
-
-    def _value_and_gradient(self, values: _Float, wrt: tuple[int, ...]) -> tuple[_Float, _Float]:
-        n = values.shape[0]
-        internal = self._internal(values)
-        position = {column: k for k, column in enumerate(wrt)}
-        shifted = np.array(
-            [g for g, column in enumerate(self._columns) if int(column) in position],
-            dtype=np.intp,
-        )
-        num_shifted = shifted.shape[0]
-        # Row 0: unshifted; rows 1 + 2k and 2 + 2k: occurrence shifted[k] at +pi/2 and -pi/2.
-        sets = np.repeat(internal[:, None, :], 1 + 2 * num_shifted, axis=1)
-        k = np.arange(num_shifted)
-        sets[:, 1 + 2 * k, shifted] += _SHIFT
-        sets[:, 2 + 2 * k, shifted] -= _SHIFT
-        flat = sets.reshape(n * (1 + 2 * num_shifted), internal.shape[1])
-        if self.n_outputs is not None:
-            multi_evs = self._run(flat).reshape(n, 1 + 2 * num_shifted, self.n_outputs)
-            chain = np.zeros((num_shifted, len(wrt)), dtype=np.float64)
-            for row, g in enumerate(shifted):
-                chain[row, position[int(self._columns[g])]] = self._slopes[g]
-            half = 0.5 * (multi_evs[:, 1::2] - multi_evs[:, 2::2])  # (n, shifted, K)
-            return multi_evs[:, 0], np.einsum("nsk,sg->nkg", half, chain)
-        evs = self._run(flat).reshape(n, 1 + 2 * num_shifted)
-        derivative = 0.5 * (evs[:, 1::2] - evs[:, 2::2])
-        # Chain rule: d<O>/dp_j = sum over occurrences g of p_j of a_g * d<O>/d(theta_g).
-        chain = np.zeros((num_shifted, len(wrt)), dtype=np.float64)
-        for row, g in enumerate(shifted):
-            chain[row, position[int(self._columns[g])]] = self._slopes[g]
-        return evs[:, 0], derivative @ chain
 
 
 class PrimitiveEngine(ExpectationEngine):
