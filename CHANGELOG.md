@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ROADMAP.md`: the work planned up to version 1.0, based on the audit in
   `memos/audit-v0.1.md`.
+- Tests that run every Python code block in the README and the documentation, and a CI step
+  that runs `examples/demo.py`.
+- README badges for the PyPI version, Python versions, CI status and licence.
+
+### Fixed
+
+- A fitted learner's `usage_` no longer counts other threads' work when several threads call
+  `predict` on it at once, and concurrent calls no longer lose updates to a compiled circuit's
+  `usage`.
+- Early stopping now explains a failed validation split in terms of `validation_fraction` and
+  `n_iter_no_change`, instead of passing on scikit-learn's message.
+- `examples/demo.py` writes its figure next to the script instead of relative to the current
+  directory.
 
 ## [0.1.0rc1] - 2026-12-01
 
