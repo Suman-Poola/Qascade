@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   circuit learner to a backend in one call, for example after loading a model.
 - A `UserWarning` when `learning_rate_init` is set but the optimiser is not Adam, instead of
   ignoring it silently.
+- `CompiledCircuit.value_and_weighted_gradient`, which returns the expectation values and a
+  row-weighted sum of their gradients. Engines can compute it without the full Jacobian; the
+  default uses `value_and_gradient`, so existing engines keep working.
 - `clip_inputs` for `QNNRegressor` and `CircuitRegressor`: clip the scaled angles to
   `[0, pi]` at prediction time, so values outside the training range no longer fold back onto
   it. Off by default.
@@ -40,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   qubits and up to 1.9x at 4 and 6; fits are 1.1–1.9x faster at 4 and 6 qubits. Values and
   gradients agree with 0.1.0rc1 to about 1e-15; after training, predictions can differ in
   the eighth decimal place.
+- Learner training is faster on large batches. When the data enters the circuit before every
+  trainable gate, as in the default QCNN, the built-in simulator computes the training
+  gradient on at most 2^n states instead of one per row ("batch collapse"), once there
+  are at least four rows per amplitude. Measured: `QNNRegressor` fits 1.3x (4 qubits, 300
+  rows) to 2.3x (6 qubits, 1000 rows) faster. Circuit-execution counts are unchanged.
 - The benchmark suite uses one weight vector for every row, as in training.
 - Public type hints name what they accept (weak learners, pass managers, Qiskit Estimator
   primitives, optimisers) instead of `Any`; `fit` and `attach` return `Self`. Runtime
