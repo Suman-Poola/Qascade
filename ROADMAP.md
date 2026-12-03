@@ -84,8 +84,8 @@ Speed, without compiled code yet:
   the gradient pass can run on at most 2^n vectors instead of one per sample.
   - Measured 3–14x for 300–1000 samples at 4–6 qubits.
   - It is slower on small batches, so it is used only when the batch is much larger than 2^n.
-- **Limit BLAS threads during `fit`** with `threadpoolctl`, which scikit-learn already installs.
-  The matrices are tiny, and on a busy machine extra threads slowed the gradient by up to 6.6x.
+- ~~**Limit BLAS threads during `fit`**~~ with `threadpoolctl`. Dropped: implemented and measured
+  in December 2026, it gave no gain, even with threaded multiclass fits (decision 44).
 - **Smaller items:** scalar angles for trainable rotations, fewer temporary arrays, and reuse of
   compiled circuits across stages.
 

@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   circuit learner to a backend in one call, for example after loading a model.
 - A `UserWarning` when `learning_rate_init` is set but the optimiser is not Adam, instead of
   ignoring it silently.
+- `clip_inputs` for `QNNRegressor` and `CircuitRegressor`: clip the scaled angles to
+  `[0, pi]` at prediction time, so values outside the training range no longer fold back onto
+  it. Off by default.
 
 ### Changed
 
