@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   circuit learner to a backend in one call, for example after loading a model.
 - A `UserWarning` when `learning_rate_init` is set but the optimiser is not Adam, instead of
   ignoring it silently.
+- `Adam` takes a learning-rate `schedule` (`"cosine"`, `"exponential"` with `decay`, or a
+  callable) and `clip_norm` for gradient-norm clipping. The defaults are unchanged.
 - `CompiledCircuit.value_and_weighted_gradient`, which returns the expectation values and a
   row-weighted sum of their gradients. Engines can compute it without the full Jacobian; the
   default uses `value_and_gradient`, so existing engines keep working.
