@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Execution engines accept a list or tuple of observables: `compile(circuit, [O1, ..., OK])` gives a
+  compiled circuit with `n_outputs = K` whose `expectation` returns `(n, K)`, `value_and_gradient`
+  `(n, K)` and `(n, K, G)`, and `value_and_weighted_gradient` takes `(n, K)` row weights. Circuit
+  executions are counted per qubit-wise-commuting measurement basis (`n_bases`), not per
+  observable, so K single-qubit Z observables cost the same as one. Single-observable results
+  and counts are unchanged.
 - `max_circuit_executions` is now a hard budget for Qascade learners: the learners take the
   parameter themselves (a cap on one `fit`, readout included, with `budget_exhausted_`), and
   the boosters split the remaining budget between the learners of each stage, so

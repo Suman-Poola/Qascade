@@ -17,6 +17,9 @@ from qiskit.transpiler import generate_preset_pass_manager
 from qascade.exceptions import NotSupportedError
 from qascade.execution import PrimitiveEngine, ResourceUsage, StatevectorEngine
 from tests.test_execution_statevector import (
+    MULTI_CASES,
+    check_multi_against_singles,
+    multi_observables,
     random_circuit,
     random_observable,
     reference_values,
@@ -687,3 +690,148 @@ def test_max_batch_size_through_a_learner_engine():
     ).fit(x, y)
     np.testing.assert_allclose(model.predict(x), reference.predict(x), atol=1e-9)
     assert model.usage_ == reference.usage_
+
+
+# --------------------------------------------------------------------------- several observables
+
+
+def _multi_circuit(seed=0):
+    rng = np.random.default_rng(seed)
+    qc = random_circuit(4, 14, rng, num_parameters=3)
+    return qc, rng.uniform(-2, 2, size=(5, len(qc.parameters)))
+
+
+@pytest.mark.parametrize(("kind", "count"), MULTI_CASES)
+def test_primitive_sequence_matches_single_compiles(kind, count):
+    qc, values = _multi_circuit(count)
+    engine = PrimitiveEngine(StatevectorEstimator())
+    check_multi_against_singles(
+        engine, qc, multi_observables(kind, count, 4), values, 1e-10, 2 if kind == "mixed" else 1
+    )
+
+
+@pytest.mark.parametrize(("kind", "count"), [("z", 3), ("mixed", 2)])
+def test_primitive_sequence_matches_statevector_engine(kind, count):
+    qc, values = _multi_circuit(7)
+    obs = multi_observables(kind, count, 4)
+    a = PrimitiveEngine(StatevectorEstimator()).compile(qc, obs)
+    b = StatevectorEngine().compile(qc, obs)
+    wrt = list(range(a.num_parameters))
+    for got, want in zip(
+        a.value_and_gradient(values, wrt), b.value_and_gradient(values, wrt), strict=True
+    ):
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-10)
+    assert a.usage == b.usage
+
+
+@pytest.mark.aer
+@pytest.mark.parametrize(("kind", "count"), [("z", 3), ("mixed", 2)])
+def test_aer_sequence_matches_single_compiles(kind, count):
+    aer = pytest.importorskip("qiskit_aer.primitives")
+    qc, values = _multi_circuit(count)
+    engine = PrimitiveEngine(aer.EstimatorV2())
+    check_multi_against_singles(
+        engine, qc, multi_observables(kind, count, 4), values, 1e-8, 2 if kind == "mixed" else 1
+    )
+
+
+def test_primitive_sequence_pub_layout_and_batching():
+    qc, values = _multi_circuit(3)
+    counter = CountingEstimator(StatevectorEstimator())
+    engine = PrimitiveEngine(counter, max_batch_size=4)
+    compiled = engine.compile(qc, multi_observables("z", 3, 4))
+    compiled.expectation(np.vstack([values, values]))  # 10 rows
+    # Chunks count rows (4, 4, 2); each PUB has shape (rows, K).
+    assert [call["sizes"] for call in counter.calls] == [[12], [12], [6]]
+    assert compiled.usage.circuit_executions == 10
+    assert compiled.usage.expectation_evaluations == 30
+
+
+def test_primitive_sequence_without_parameters():
+    qc = QuantumCircuit(2)
+    qc.h(0)
+    obs = [SparsePauliOp("IZ"), SparsePauliOp("XI"), SparsePauliOp("IX")]
+    compiled = PrimitiveEngine(StatevectorEstimator()).compile(qc, obs)
+    np.testing.assert_allclose(compiled.expectation(np.zeros((3, 0))), [[0, 0, 1]] * 3, atol=1e-12)
+
+
+def test_primitive_sequence_truncated_result_is_reported():
+    qc = QuantumCircuit(2)
+    qc.h(0)
+    engine = PrimitiveEngine(TruncatingEstimator())
+    compiled = engine.compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("ZI")])
+    with pytest.raises(RuntimeError, match="returned 3 expectation values for a PUB of 2"):
+        compiled.expectation(np.zeros((2, 0)))
+
+
+def test_primitive_sequence_validation_and_row_weights():
+    w = Parameter("w")
+    qc = QuantumCircuit(2)
+    qc.ry(w, 0)
+    engine = PrimitiveEngine(StatevectorEstimator())
+    with pytest.raises(ValueError, match="empty sequence"):
+        engine.compile(qc, [])
+    with pytest.raises(ValueError, match="qubits"):
+        engine.compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("Z")])
+    compiled = engine.compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("ZI")])
+    with pytest.raises(ValueError, match="row_weights"):
+        compiled.value_and_weighted_gradient(np.zeros((4, 1)), [0], lambda v: np.ones(4))
+    assert compiled.expectation(np.zeros((0, 1))).shape == (0, 2)
+    value, jac = compiled.value_and_gradient(np.zeros((0, 1)), [0])
+    assert value.shape == (0, 2)
+    assert jac.shape == (0, 2, 1)
+
+
+def test_primitive_sequence_usage_and_cost_match_actual():
+    qc, values = _multi_circuit(5)
+    for kind, bases in (("z", 1), ("mixed", 2)):
+        compiled = PrimitiveEngine(StatevectorEstimator()).compile(
+            qc, multi_observables(kind, 3, 4)
+        )
+        wrt = list(range(compiled.num_parameters))
+        cost = compiled.execution_cost(5, gradient=True, wrt=wrt)
+        compiled.value_and_gradient(values, wrt)
+        single = PrimitiveEngine(StatevectorEstimator()).compile(qc, SparsePauliOp("IIIZ"))
+        single.value_and_gradient(values, wrt)
+        assert compiled.usage.circuit_executions == cost == bases * single.usage.circuit_executions
+        assert compiled.usage.expectation_evaluations == 3 * 5
+        assert compiled.usage.gradient_evaluations == 3 * 5
+
+
+def test_transpile_cache_distinguishes_observable_sequences():
+    qc, _ = _shared_circuit()
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm)
+    first = [SparsePauliOp("IIZ"), SparsePauliOp("IZI")]
+    a = engine.compile(qc, first)
+    assert pm.runs == 1
+    b = engine.compile(qc, first)
+    assert pm.runs == 1  # same sequence: hit
+    assert list(b.isa_observable) == list(a.isa_observable)
+    others = [
+        [SparsePauliOp("IIZ"), SparsePauliOp("ZII")],  # different labels
+        [SparsePauliOp("IIZ"), SparsePauliOp("IZI", [0.5])],  # different coefficients
+        first[::-1],  # different order
+        first[:1],  # a prefix
+    ]
+    for different in others:
+        before = pm.runs
+        engine.compile(qc, different)
+        assert pm.runs == before + 1
+    runs = pm.runs
+    engine.compile(qc, SparsePauliOp("IIZ"))  # a single observable equal to the prefix: hit
+    assert pm.runs == runs
+    assert len(a.isa_observable) == 2
+
+
+def test_transpile_cache_entries_are_not_shared_for_sequences():
+    qc, _ = _shared_circuit()
+    pm = _generic_pass_manager()
+    engine = PrimitiveEngine(StatevectorEstimator(), pass_manager=pm)
+    obs = [SparsePauliOp("IIZ"), SparsePauliOp("IZI")]
+    first = engine.compile(qc, obs)
+    expected = [o.copy() for o in first.isa_observable]
+    first.isa_observable[0].coeffs[0] = 9.0  # mutate a returned observable in place
+    second = engine.compile(qc, obs)
+    assert pm.runs == 1
+    assert list(second.isa_observable) == expected

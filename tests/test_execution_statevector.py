@@ -729,3 +729,219 @@ def test_usage_is_exact_under_threads():
         gradient_evaluations=n_calls * 5,
         circuit_executions=n_calls * 5 * (1 + 1 + 2),
     )
+
+
+# --------------------------------------------------------------------------- several observables
+
+
+def z_label(num_qubits, qubit):
+    return "I" * (num_qubits - 1 - qubit) + "Z" + "I" * qubit
+
+
+def multi_observables(kind, count, num_qubits):
+    """``count`` observables: single-Z on distinct qubits, or with an X-type one (2 bases)."""
+    obs = [SparsePauliOp(z_label(num_qubits, q)) for q in range(count)]
+    if kind == "mixed":
+        labels = ["I" * (num_qubits - 1) + "X", "Z" + "I" * (num_qubits - 1)]
+        obs[-1] = SparsePauliOp(labels, [0.7, -0.3])
+    return obs
+
+
+MULTI_CASES = [("z", 1), ("z", 2), ("z", 3), ("mixed", 2), ("mixed", 3)]
+
+
+def check_multi_against_singles(engine, qc, observables, values, atol, expected_bases):
+    """A sequence compile equals separate single compiles, and weighted gradients match."""
+    k_out = len(observables)
+    multi = engine.compile(qc, observables)
+    singles = [engine.compile(qc, o) for o in observables]
+    n_params = multi.num_parameters
+    wrt = list(range(n_params))
+    assert multi.n_outputs == k_out
+    assert multi.n_bases == expected_bases
+    assert all(c.n_outputs is None and c.n_bases == 1 for c in singles)
+    n = values.shape[0]
+    expectation = multi.expectation(values)
+    assert expectation.shape == (n, k_out)
+    value, jac = multi.value_and_gradient(values, wrt)
+    assert value.shape == (n, k_out)
+    assert jac.shape == (n, k_out, n_params)
+    rng = np.random.default_rng(12345)
+    weights = rng.normal(size=(n, k_out))
+    seen = []
+    out, weighted = multi.value_and_weighted_gradient(
+        values, wrt, lambda v: seen.append(v.shape) or weights
+    )
+    assert seen == [(n, k_out)]
+    np.testing.assert_allclose(out, value, rtol=0, atol=atol)
+    expected_weighted = np.zeros(n_params)
+    for k, single in enumerate(singles):
+        np.testing.assert_allclose(expectation[:, k], single.expectation(values), rtol=0, atol=atol)
+        v, g = single.value_and_gradient(values, wrt)
+        np.testing.assert_allclose(value[:, k], v, rtol=0, atol=atol)
+        np.testing.assert_allclose(jac[:, k], g, rtol=0, atol=atol)
+        expected_weighted += weights[:, k] @ g
+    np.testing.assert_allclose(weighted, expected_weighted, rtol=0, atol=10 * atol)
+
+    # Finite differences of sum_ik c_ik <O_k>_i.
+    def total(x):
+        return float(np.sum(weights * multi.expectation(x)))
+
+    fd = np.empty(n_params)
+    for j in range(n_params):
+        e = np.zeros(n_params)
+        e[j] = 1e-5
+        fd[j] = (total(values + e) - total(values - e)) / 2e-5
+    np.testing.assert_allclose(weighted, fd, rtol=0, atol=1e-6)
+    return multi
+
+
+@pytest.mark.parametrize(("kind", "count"), MULTI_CASES)
+def test_statevector_sequence_matches_single_compiles(kind, count):
+    rng = np.random.default_rng(900 + count)
+    qc = random_circuit(4, 14, rng, num_parameters=3)
+    values = rng.uniform(-2, 2, size=(6, len(qc.parameters)))
+    obs = multi_observables(kind, count, 4)
+    check_multi_against_singles(
+        StatevectorEngine(), qc, obs, values, 1e-12, 2 if kind == "mixed" else 1
+    )
+
+
+def test_statevector_sequence_chunking_and_constant_columns():
+    rng = np.random.default_rng(910)
+    qc = random_circuit(3, 14, rng, num_parameters=3)
+    obs = multi_observables("z", 3, 3)
+    x = rng.uniform(-2, 2, size=(9, len(qc.parameters)))
+    x[:, 1] = x[0, 1]
+    whole = StatevectorEngine().compile(qc, obs)
+    chunked = StatevectorEngine(max_batch_size=2).compile(qc, obs)
+    np.testing.assert_allclose(whole.expectation(x), chunked.expectation(x), rtol=0, atol=1e-13)
+    weights = rng.normal(size=(9, 3))
+    wrt = list(range(x.shape[1]))
+    a = whole.value_and_weighted_gradient(x, wrt, lambda v: weights)
+    b = chunked.value_and_weighted_gradient(x, wrt, lambda v: weights)
+    np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["z", "mixed"])
+@pytest.mark.parametrize("num_qubits", [3, 5])
+def test_batch_collapse_with_sequence_matches_per_row(num_qubits, kind, monkeypatch):
+    rng = np.random.default_rng(920 + num_qubits)
+    qc, features, weight_params, _ = build_qcnn(num_qubits)
+    params = [*features, *weight_params]
+    obs = multi_observables(kind, 3, num_qubits)
+    compiled = StatevectorEngine().compile(qc, obs, params)
+    n_features, n_weights = len(features), len(weight_params)
+    wrt = list(range(n_features, n_features + n_weights))
+    n_rows = 6 * 2**num_qubits
+    values = _qcnn_values(rng, n_rows, n_features, n_weights)
+    weights = rng.normal(size=(n_rows, 3))
+    weights[rng.random(n_rows) < 0.2] = 0.0
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 0.0)
+    assert _collapse_used(compiled, values, wrt)
+    v1, g1 = compiled.value_and_weighted_gradient(values, wrt, lambda out: weights)
+    monkeypatch.setattr(_statevector, "_COLLAPSE_ROWS_PER_AMPLITUDE", 1e18)
+    v2, g2 = compiled.value_and_weighted_gradient(values, wrt, lambda out: weights)
+    np.testing.assert_array_equal(v1, v2)
+    np.testing.assert_allclose(g1, g2, rtol=0, atol=1e-10)
+    _, jac = compiled.value_and_gradient(values, wrt)
+    np.testing.assert_allclose(g1, np.einsum("nk,nkg->g", weights, jac), rtol=0, atol=1e-10)
+
+
+def test_collapse_threshold_scales_with_the_number_of_outputs(monkeypatch):
+    qc, features, weight_params, _ = build_qcnn(3)
+    multi = StatevectorEngine().compile(
+        qc, multi_observables("z", 3, 3), [*features, *weight_params]
+    )
+    n_features, n_weights = len(features), len(weight_params)
+    wrt = list(range(n_features, n_features + n_weights))
+    rng = np.random.default_rng(930)
+    calls = []
+    monkeypatch.setattr(
+        type(multi),
+        "_collapsed_gradient",
+        lambda self, *a, **k: calls.append(1) or np.zeros(len(wrt)),
+    )
+    ratio = _statevector._COLLAPSE_ROWS_PER_AMPLITUDE
+    # Enough rows for one output, not for three (threshold (K + 1) / 2 = 2x): per-row path.
+    values = _qcnn_values(rng, int(ratio * 8) + 8, n_features, n_weights)
+    multi.value_and_weighted_gradient(values, wrt, lambda out: np.ones_like(out))
+    assert calls == []
+    values = _qcnn_values(rng, int(ratio * 8 * 2) + 8, n_features, n_weights)
+    multi.value_and_weighted_gradient(values, wrt, lambda out: np.ones_like(out))
+    assert len(calls) == 3  # one collapse per output
+
+
+def test_statevector_sequence_usage_and_cost_previews():
+    w = ParameterVector("w", 2)
+    qc = QuantumCircuit(3)
+    qc.rx(w[0], 0)
+    qc.ry(w[0], 1)
+    qc.rzz(w[1], 0, 1)
+    single = StatevectorEngine().compile(qc, SparsePauliOp("IIZ"))
+    one_basis = StatevectorEngine().compile(qc, multi_observables("z", 3, 3))
+    two_bases = StatevectorEngine().compile(qc, multi_observables("mixed", 3, 3))
+    assert (single.n_bases, one_basis.n_bases, two_bases.n_bases) == (1, 1, 2)
+    assert single.n_outputs is None
+    assert one_basis.n_outputs == 3
+    for compiled, bases, outs in ((single, 1, 1), (one_basis, 1, 3), (two_bases, 2, 3)):
+        assert compiled.execution_cost(4) == 4 * bases
+        compiled.expectation(np.zeros((4, 2)))
+        assert compiled.usage == ResourceUsage(4 * outs, 0, 4 * bases)
+        for wrt in ([0], [0, 1], []):
+            for weighted in (False, True):
+                cost = compiled.execution_cost(5, gradient=True, wrt=wrt)
+                before = compiled.usage.copy()
+                if weighted:
+                    compiled.value_and_weighted_gradient(
+                        np.zeros((5, 2)), wrt, lambda v: np.ones_like(v)
+                    )
+                else:
+                    compiled.value_and_gradient(np.zeros((5, 2)), wrt)
+                now = compiled.usage
+                assert now.circuit_executions - before.circuit_executions == cost
+                assert now.gradient_evaluations - before.gradient_evaluations == 5 * outs
+                assert now.expectation_evaluations - before.expectation_evaluations == 5 * outs
+    # Single-observable counts are exactly the old ones (no basis counting): G = 2, 3, 0 shifted.
+    expected = 4 + 5 * (5 + 7 + 1) * 2
+    assert single.usage == ResourceUsage(4 + 5 * 3 * 2, 5 * 3 * 2, expected)
+    assert two_bases.execution_cost(0) == 0
+
+
+def test_statevector_sequence_empty_inputs_and_shapes():
+    w = Parameter("w")
+    qc = QuantumCircuit(2)
+    qc.ry(w, 0)
+    compiled = StatevectorEngine().compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("ZI")])
+    assert compiled.expectation(np.zeros((0, 1))).shape == (0, 2)
+    value, jac = compiled.value_and_gradient(np.zeros((0, 1)), [0])
+    assert value.shape == (0, 2)
+    assert jac.shape == (0, 2, 1)
+    value, grad = compiled.value_and_weighted_gradient(np.zeros((0, 1)), [0], lambda v: v)
+    assert value.shape == (0, 2)
+    assert grad.shape == (1,)
+    assert compiled.usage == ResourceUsage()
+    # A one-element sequence still has an output axis; a tuple works like a list.
+    one = StatevectorEngine().compile(qc, (SparsePauliOp("IZ"),))
+    assert one.n_outputs == 1
+    assert one.expectation(np.zeros((3, 1))).shape == (3, 1)
+
+
+def test_statevector_sequence_validation():
+    w = Parameter("w")
+    qc = QuantumCircuit(2)
+    qc.ry(w, 0)
+    engine = StatevectorEngine()
+    with pytest.raises(ValueError, match="empty sequence"):
+        engine.compile(qc, [])
+    with pytest.raises(ValueError, match="empty sequence"):
+        engine.compile(qc, ())
+    with pytest.raises(ValueError, match="qubits"):
+        engine.compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("Z")])
+    with pytest.raises(TypeError, match="SparsePauliOp"):
+        engine.compile(qc, [SparsePauliOp("IZ"), 3])
+    compiled = engine.compile(qc, [SparsePauliOp("IZ"), SparsePauliOp("ZI")])
+    with pytest.raises(ValueError, match=r"row_weights.*\(4, 2\)"):
+        compiled.value_and_weighted_gradient(np.zeros((4, 1)), [0], lambda v: np.ones(4))
+    with pytest.raises(ValueError, match="row_weights"):
+        compiled.value_and_weighted_gradient(np.zeros((4, 1)), [0], lambda v: np.ones((4, 3)))

@@ -15,7 +15,8 @@ from qascade.execution._analysis import (
     InstructionInfo,
     Rotation,
     analyze_circuit,
-    check_observable,
+    check_observables,
+    count_measurement_bases,
 )
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, _positive_int
 
@@ -31,10 +32,12 @@ _CACHE_AMPLITUDES = 2**14
 _MIN_CHUNK = 16
 
 #: Batch collapse (see ``_value_and_weighted_gradient``) is used when the batch has at least
-#: ``_COLLAPSE_ROWS_PER_AMPLITUDE * 2**n_qubits`` rows. Collapse costs O(rows * 4**n) to build
-#: the density matrix, an eigendecomposition and an adjoint pass on up to 2**n vectors, against
-#: an adjoint pass on every row. Measured for the default QCNN at 4, 6 and 8 qubits: slower at
-#: 1x, roughly break-even at 2x and consistently faster from 4x.
+#: ``_COLLAPSE_ROWS_PER_AMPLITUDE * 2**n_qubits`` rows (times ``(K + 1) / 2`` with ``K``
+#: observables, because collapse is repeated for each of them). Collapse costs O(rows * 4**n) to
+#: build the density matrix, an eigendecomposition and an adjoint pass on up to 2**n vectors,
+#: against an adjoint pass on every row. Measured for the default QCNN at 4, 6 and 8 qubits: slower
+#: at 1x, roughly break-even at 2x and consistently faster from 4x. With K observables the
+#: measured break-even is about 4, 8 and 14 times 2**n rows for K = 1, 3 and 6.
 _COLLAPSE_ROWS_PER_AMPLITUDE = 4.0
 #: Eigenvalues of the collapsed density matrix with ``|lambda| <= tol * max|lambda|`` are dropped.
 #: Rounding in ``eigh`` is about 1e-16 relative to the largest eigenvalue, so 1e-14 removes only
@@ -314,8 +317,11 @@ class StatevectorCompiledCircuit(CompiledCircuit):
     ----------
     circuit : qiskit.QuantumCircuit
         The circuit as given.
-    observable : qiskit.quantum_info.SparsePauliOp
-        The simplified observable with real coefficients.
+    observable : qiskit.quantum_info.SparsePauliOp or tuple of SparsePauliOp
+        The simplified observable with real coefficients (a tuple of them when compiled with
+        a sequence of observables).
+    observables : tuple of qiskit.quantum_info.SparsePauliOp
+        The same as a tuple, a one-tuple for a single observable.
     num_qubits : int
         Number of qubits.
     """
@@ -330,7 +336,6 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         max_batch_size: int | None,
     ) -> None:
         analysis = analyze_circuit(circuit, parameters)
-        super().__init__(analysis.parameters, analysis.shift_counts)
         n_qubits = analysis.num_qubits
         if n_qubits < 1:
             raise ValueError("the circuit must have at least one qubit.")
@@ -340,8 +345,16 @@ class StatevectorCompiledCircuit(CompiledCircuit):
                 "StatevectorEngine (memory grows as 2**n_qubits). Pass a larger max_qubits, "
                 "or use a PrimitiveEngine, e.g. with qiskit_aer.primitives.EstimatorV2."
             )
+        checked, n_outputs = check_observables(observable, n_qubits)
+        super().__init__(
+            analysis.parameters,
+            analysis.shift_counts,
+            n_outputs,
+            1 if n_outputs is None else count_measurement_bases(checked),
+        )
         self.circuit = circuit
-        self.observable = check_observable(observable, n_qubits)
+        self.observables = checked
+        self.observable = checked[0] if n_outputs is None else checked
         self.num_qubits = n_qubits
         self._dim = 2**n_qubits
         if max_batch_size is None:
@@ -375,7 +388,8 @@ class StatevectorCompiledCircuit(CompiledCircuit):
             state = step.apply(state, inverse=False)
         self._initial = state
         self._steps = steps[first:]
-        self._operator = self.observable.to_matrix(sparse=True).tocsr()
+        self._operators = [o.to_matrix(sparse=True).tocsr() for o in checked]
+        self._operator = self._operators[0]
 
     @property
     def supports_gradient(self) -> bool:
@@ -419,17 +433,31 @@ class StatevectorCompiledCircuit(CompiledCircuit):
                 state = step.apply(state, inverse=False)
         return state
 
-    def _observe(self, state: _Complex) -> tuple[_Float, _Complex]:
-        applied = np.asarray(self._operator @ state.T, dtype=np.complex128).T
+    def _observe(self, state: _Complex, operator: Any = None) -> tuple[_Float, _Complex]:
+        """Return expectation values and ``O state`` for ``operator`` (default: the single one)."""
+        if operator is None:
+            operator = self._operator
+        applied = np.asarray(operator @ state.T, dtype=np.complex128).T
         # Re <psi|O psi> from the real and imaginary parts, without a conjugated copy.
         value = np.einsum("ij,ij->i", state.real, applied.real)
         value += np.einsum("ij,ij->i", state.imag, applied.imag)
         return value, applied
 
+    def _observe_all(self, state: _Complex) -> _Float:
+        """Return the expectation values of every observable of a sequence, shape (n, K)."""
+        return np.stack([self._observe(state, op)[0] for op in self._operators], axis=1)
+
     def _batches(self, n: int) -> list[slice]:
         return [slice(i, min(i + self._chunk, n)) for i in range(0, n, self._chunk)]
 
     def _expectation(self, values: _Float) -> _Float:
+        if self.n_outputs is not None:
+            return np.concatenate(
+                [
+                    self._observe_all(self._forward(values[b], _constant_columns(values[b])))
+                    for b in self._batches(len(values))
+                ]
+            )
         return np.concatenate(
             [
                 self._observe(self._forward(values[b], _constant_columns(values[b])))[0]
@@ -439,9 +467,24 @@ class StatevectorCompiledCircuit(CompiledCircuit):
 
     def _value_and_gradient(self, values: _Float, wrt: tuple[int, ...]) -> tuple[_Float, _Float]:
         n = values.shape[0]
+        position, needed = self._needed(wrt)
+        if self.n_outputs is not None:
+            k_out = self.n_outputs
+            multi_value = np.empty((n, k_out), dtype=np.float64)
+            multi_grad = np.zeros((n, k_out, len(wrt)), dtype=np.float64)
+            for batch in self._batches(n):
+                chunk = values[batch]
+                constant = _constant_columns(chunk)
+                state = self._forward(chunk, constant)
+                for k, operator in enumerate(self._operators):
+                    value, applied = self._observe(state, operator)
+                    multi_value[batch, k] = value
+                    multi_grad[batch, k] = self._backward(
+                        chunk, constant, state, applied, needed, position, len(wrt)
+                    )
+            return multi_value, multi_grad
         out_value = np.empty(n, dtype=np.float64)
         out_grad = np.zeros((n, len(wrt)), dtype=np.float64)
-        position, needed = self._needed(wrt)
         for batch in self._batches(n):
             value, gradient = self._adjoint(values[batch], needed, position, len(wrt))
             out_value[batch] = value
@@ -495,21 +538,59 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         """
         position, needed = self._needed(wrt)
         constant = _constant_columns(values)
-        if not self._can_collapse(values, position, needed, constant):
+        multi = self.n_outputs is not None
+        collapse = self._can_collapse(values, position, needed, constant)
+        if multi:
+            assert self.n_outputs is not None
+            # Collapse is repeated per output while the per-row pass is shared: measured break-even
+            # at about 4, 8 and 14 times 2**n rows for 1, 3 and 6 outputs, i.e. (K + 1) / 2.
+            collapse = collapse and values.shape[0] >= (
+                _COLLAPSE_ROWS_PER_AMPLITUDE * self._dim * (self.n_outputs + 1) / 2
+            )
+        if not collapse and not multi:
             return super()._value_and_weighted_gradient(values, wrt, row_weights)
+        if not collapse:
+            return self._weighted_gradient_per_row(values, position, needed, row_weights)
 
         n = values.shape[0]
         first = needed[0]
         split = np.empty((n, self._dim), dtype=np.complex128)
-        out = np.empty(n, dtype=np.float64)
+        out = np.empty(self._out_shape(n), dtype=np.float64)
         for b in self._batches(n):
             chunk = values[b]
             chunk_constant = _constant_columns(chunk)
             before = self._forward(chunk, chunk_constant, stop=first)
             split[b] = before
-            out[b] = self._observe(self._forward(chunk, chunk_constant, before, first))[0]
+            after = self._forward(chunk, chunk_constant, before, first)
+            out[b] = self._observe_all(after) if multi else self._observe(after)[0]
         weights = self._check_row_weights(row_weights, out)
 
+        gradient = np.zeros(len(wrt), dtype=np.float64)
+        if not multi:
+            gradient += self._collapsed_gradient(
+                split, weights, values[:1], needed, position, len(wrt), None
+            )
+            return out, gradient
+        # One collapse per output k: sum_i c_ik <phi_i| U^dag O_k U |phi_i>.
+        for k, operator in enumerate(self._operators):
+            gradient += self._collapsed_gradient(
+                split, weights[:, k], values[:1], needed, position, len(wrt), operator
+            )
+        return out, gradient
+
+    def _collapsed_gradient(
+        self,
+        split: _Complex,
+        weights: _Float,
+        one: _Float,
+        needed: list[int],
+        position: dict[int, int],
+        num_columns: int,
+        operator: Any,
+    ) -> _Float:
+        """Weighted gradient of one observable from the states ``split`` before the first gate."""
+        n = split.shape[0]
+        first = needed[0]
         # rho[a, b] = sum_i c_i phi_i[a] conj(phi_i[b]), accumulated in chunks.
         rho = np.zeros((self._dim, self._dim), dtype=np.complex128)
         for b in self._batches(n):
@@ -517,19 +598,48 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         eigenvalues, eigenvectors = np.linalg.eigh(rho)
         scale = np.abs(eigenvalues).max()
         keep = np.abs(eigenvalues) > _COLLAPSE_EIGENVALUE_TOL * scale
-        gradient = np.zeros(len(wrt), dtype=np.float64)
+        gradient = np.zeros(num_columns, dtype=np.float64)
         if scale == 0.0 or not keep.any():
-            return out, gradient
+            return gradient
         lam = eigenvalues[keep]
         vectors = np.ascontiguousarray(eigenvectors[:, keep].T)
         # Every column used from the first trainable step on is constant: one row stands for all.
-        one = values[:1]
         for b in self._batches(len(lam)):
             k = b.stop - b.start
             _, grad = self._adjoint(
-                np.repeat(one, k, axis=0), needed, position, len(wrt), vectors[b].copy(), first
+                np.repeat(one, k, axis=0),
+                needed,
+                position,
+                num_columns,
+                vectors[b].copy(),
+                first,
+                operator,
             )
             gradient += lam[b] @ grad
+        return gradient
+
+    def _weighted_gradient_per_row(
+        self,
+        values: _Float,
+        position: dict[int, int],
+        needed: list[int],
+        row_weights: Callable[[_Float], ArrayLike],
+    ) -> tuple[_Float, _Float]:
+        """Several observables: one adjoint pass per row with ``sum_k c_ik O_k`` as observable.
+
+        The weights depend on the values, so the forward pass runs once to get the values and
+        again inside the adjoint pass; the backward pass dominates, so this costs little.
+        """
+        out = self._expectation(values)
+        weights = self._check_row_weights(row_weights, out)
+        gradient = np.zeros(len(position), dtype=np.float64)
+        if not needed:
+            return out, gradient
+        for batch in self._batches(values.shape[0]):
+            _, grad = self._adjoint(
+                values[batch], needed, position, len(position), combine=weights[batch]
+            )
+            gradient += grad.sum(axis=0)
         return out, gradient
 
     def _adjoint(
@@ -540,14 +650,38 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         num_columns: int,
         state: _Complex | None = None,
         start: int = 0,
+        operator: Any = None,
+        combine: _Float | None = None,
     ) -> tuple[_Float, _Float]:
-        n = values.shape[0]
+        """Forward pass, then the adjoint pass for ``operator`` or ``sum_k combine[:, k] O_k``."""
         constant = _constant_columns(values)
         state = self._forward(values, constant, state, start)
-        value, applied = self._observe(state)
+        if combine is None:
+            value, applied = self._observe(state, operator)
+        else:
+            value = np.zeros(0, dtype=np.float64)  # not needed by the caller
+            applied = np.zeros_like(state)
+            for k, op in enumerate(self._operators):
+                applied += combine[:, k, None] * self._observe(state, op)[1]
+        return value, self._backward(
+            values, constant, state, applied, needed, position, num_columns
+        )
+
+    def _backward(
+        self,
+        values: _Float,
+        constant: NDArray[np.bool_],
+        state: _Complex,
+        applied: _Complex,
+        needed: list[int],
+        position: dict[int, int],
+        num_columns: int,
+    ) -> _Float:
+        """Adjoint pass from the final ``state`` and ``lambda = O state``; shape (n, columns)."""
+        n = values.shape[0]
         gradient = np.zeros((n, num_columns), dtype=np.float64)
         if not needed:
-            return value, gradient
+            return gradient
         # Propagate psi and lambda = O psi backwards together, stacked on the batch axis.
         stacked: _Complex = np.concatenate([state, applied], axis=0)
         first = needed[0]
@@ -572,7 +706,7 @@ class StatevectorCompiledCircuit(CompiledCircuit):
                 stacked = step.apply(stacked, -theta)
             else:
                 stacked = step.apply(stacked, inverse=True)
-        return value, gradient
+        return gradient
 
 
 class StatevectorEngine(ExpectationEngine):
@@ -634,8 +768,9 @@ class StatevectorEngine(ExpectationEngine):
         circuit : qiskit.QuantumCircuit
             The parameterised circuit, acting on the all-zero state. Barriers and delays are
             ignored and the global phase is irrelevant.
-        observable : qiskit.quantum_info.SparsePauliOp
-            A Hermitian observable on the same number of qubits.
+        observable : SparsePauliOp or list/tuple of SparsePauliOp
+            A Hermitian observable on the same number of qubits, or a non-empty list or tuple
+            of them (results then carry an output axis; see :class:`CompiledCircuit`).
         parameters : sequence of qiskit.circuit.Parameter, optional
             Column order of the ``values`` arrays. Must contain every circuit parameter;
             extra parameters are allowed and get zero gradient. Defaults to

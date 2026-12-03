@@ -37,11 +37,19 @@ class ResourceUsage:
     expectation_evaluations : int, default=0
         Number of (parameter set, observable) expectation values requested.
     gradient_evaluations : int, default=0
-        Number of per-sample gradients requested.
+        Number of per-sample gradients requested (per observable).
     circuit_executions : int, default=0
         Hardware-equivalent circuit executions: one per expectation value, plus two per shifted
         gate occurrence per sample for a gradient (what the parameter-shift rule needs on
         hardware), whatever engine actually did the work.
+
+    Notes
+    -----
+    A circuit compiled with a *sequence* of ``K`` observables counts ``K`` expectation (and
+    gradient) evaluations per sample, but its circuit executions are multiplied by ``n_bases``,
+    the number of qubit-wise-commuting measurement groups needed for all the observables
+    together, not by ``K``: one measurement setting yields every observable of a group. For a
+    single observable the counts are exactly the ones above (no basis count is applied).
 
     Examples
     --------
@@ -102,7 +110,7 @@ class ResourceUsage:
 
 
 class CompiledCircuit(ABC):
-    """One circuit and one observable, ready for repeated evaluation.
+    """One circuit and one observable (or several), ready for repeated evaluation.
 
     Instances are created by :meth:`ExpectationEngine.compile`. The public methods validate
     their inputs and update :attr:`usage`; subclasses implement the private hooks
@@ -116,6 +124,11 @@ class CompiledCircuit(ABC):
     shift_counts : numpy.ndarray of shape (num_parameters,)
         For each parameter column, the number of gate occurrences whose angle depends on it
         (the gates a parameter-shift gradient would have to shift).
+    n_outputs : int or None, default=None
+        ``None`` for a single observable; the number ``K`` of observables for a sequence.
+    n_bases : int, default=1
+        For a sequence, the number of qubit-wise-commuting measurement groups of the union of
+        all observables' Pauli terms. Ignored (kept at 1) for a single observable.
 
     Attributes
     ----------
@@ -123,10 +136,28 @@ class CompiledCircuit(ABC):
         Column order of the ``values`` arrays.
     usage : ResourceUsage
         Running total of the resources this object has consumed.
+    n_outputs : int or None
+        ``None`` for a single observable, ``K`` for a sequence of ``K`` observables (even 1).
+        With a sequence, every result gains an output axis of length ``K``: ``expectation``
+        returns ``(n, K)``, ``value_and_gradient`` returns ``(n, K)`` and ``(n, K, len(wrt))``,
+        and ``value_and_weighted_gradient`` takes row weights of shape ``(n, K)``, returns values
+        ``(n, K)`` and the gradient ``sum_i sum_k c_ik d<O_k>_i/d theta`` of shape
+        ``(len(wrt),)``.
+    n_bases : int
+        Measurement bases charged per circuit execution: 1 for a single observable (no basis
+        counting is done), the number of qubit-wise-commuting groups for a sequence.
     """
 
-    def __init__(self, parameters: tuple[Parameter, ...], shift_counts: NDArray[np.int64]) -> None:
+    def __init__(
+        self,
+        parameters: tuple[Parameter, ...],
+        shift_counts: NDArray[np.int64],
+        n_outputs: int | None = None,
+        n_bases: int = 1,
+    ) -> None:
         self.parameters: tuple[Parameter, ...] = tuple(parameters)
+        self.n_outputs = n_outputs
+        self.n_bases = int(n_bases) if n_outputs is not None else 1
         self.usage = ResourceUsage()
         self._shift_counts = np.asarray(shift_counts, dtype=np.int64)
         if self._shift_counts.shape != (len(self.parameters),):
@@ -152,8 +183,9 @@ class CompiledCircuit(ABC):
 
         Returns
         -------
-        numpy.ndarray of shape (n,)
-            The expectation values.
+        numpy.ndarray of shape (n,) or (n, K)
+            The expectation values; ``(n, K)`` when compiled with a sequence of ``K``
+            observables.
 
         Raises
         ------
@@ -170,7 +202,10 @@ class CompiledCircuit(ABC):
         The count is deterministic and identical for every engine: ``n_rows`` for
         :meth:`expectation`, and ``n_rows * (1 + 2 * G)`` for :meth:`value_and_gradient` and
         :meth:`value_and_weighted_gradient`, where ``G`` is the number of gate occurrences
-        depending on a parameter in ``wrt`` (all parameters when ``wrt`` is ``None``).
+        depending on a parameter in ``wrt`` (all parameters when ``wrt`` is ``None``). With a
+        sequence of observables every count is multiplied by :attr:`n_bases` (the number of
+        qubit-wise-commuting measurement groups), not by the number of observables; a single
+        observable is never multiplied.
 
         Parameters
         ----------
@@ -190,10 +225,10 @@ class CompiledCircuit(ABC):
         if n <= 0:
             return 0
         if not gradient:
-            return n
+            return n * self.n_bases
         columns = range(self.num_parameters) if wrt is None else self._check_wrt(wrt)
         shifted = int(self._shift_counts[list(columns)].sum()) if len(columns) else 0
-        return n * (1 + 2 * shifted)
+        return n * (1 + 2 * shifted) * self.n_bases
 
     def _expectation_with_usage(
         self, values: ArrayLike
@@ -206,12 +241,22 @@ class CompiledCircuit(ABC):
         x = self._check_values(values)
         n = x.shape[0]
         if n == 0:
-            return np.zeros(0, dtype=np.float64), ResourceUsage()
+            return np.zeros(self._out_shape(0), dtype=np.float64), ResourceUsage()
         out = np.asarray(self._expectation(x), dtype=np.float64)
-        used = ResourceUsage(expectation_evaluations=n, circuit_executions=n)
+        used = ResourceUsage(
+            expectation_evaluations=n * self._outputs, circuit_executions=self.execution_cost(n)
+        )
         with _USAGE_LOCK:
             self.usage += used
         return out, used
+
+    @property
+    def _outputs(self) -> int:
+        """Number of observables, 1 for a single one."""
+        return 1 if self.n_outputs is None else self.n_outputs
+
+    def _out_shape(self, n: int) -> tuple[int, ...]:
+        return (n,) if self.n_outputs is None else (n, self.n_outputs)
 
     def value_and_gradient(
         self, values: ArrayLike, wrt: Sequence[int]
@@ -228,11 +273,12 @@ class CompiledCircuit(ABC):
 
         Returns
         -------
-        values : numpy.ndarray of shape (n,)
-            The expectation values.
-        gradient : numpy.ndarray of shape (n, len(wrt))
+        values : numpy.ndarray of shape (n,) or (n, K)
+            The expectation values (``(n, K)`` with a sequence of ``K`` observables).
+        gradient : numpy.ndarray of shape (n, len(wrt)) or (n, K, len(wrt))
             ``gradient[i, k]`` is the derivative of the expectation value of row ``i`` with
-            respect to parameter column ``wrt[k]``.
+            respect to parameter column ``wrt[k]``; with a sequence of observables
+            ``gradient[i, j, k]`` is the derivative of observable ``j``.
 
         Raises
         ------
@@ -246,7 +292,8 @@ class CompiledCircuit(ABC):
         On ``n`` samples this adds ``n`` to ``usage.expectation_evaluations`` and to
         ``usage.gradient_evaluations``, and ``n * (1 + 2 * G)`` to ``usage.circuit_executions``,
         where ``G`` is the number of gate occurrences whose angle depends on a parameter in
-        ``wrt``.
+        ``wrt``. With a sequence of ``K`` observables the first two grow to ``n * K`` and the
+        executions are multiplied by :attr:`n_bases`.
         """
         return self._gradient_call(values, wrt, None)
 
@@ -265,6 +312,9 @@ class CompiledCircuit(ABC):
         replaces the rows by the eigenvectors of ``sum_i c_i |psi_i><psi_i|`` when the rows
         differ only before the first trainable gate.
 
+        With a sequence of ``K`` observables the weights have one column per observable and the
+        result is ``sum_i sum_k c_ik d<O_k>_i/dw``.
+
         Parameters
         ----------
         values : array-like of shape (n, num_parameters)
@@ -272,15 +322,16 @@ class CompiledCircuit(ABC):
         wrt : sequence of int
             The parameter columns to differentiate with respect to, without repeats.
         row_weights : callable
-            Maps the expectation values, an array of shape ``(n,)``, to the row weights
-            ``c``, an array of shape ``(n,)``.
+            Maps the expectation values, an array of shape ``(n,)`` (``(n, K)`` with a sequence
+            of observables), to the row weights ``c`` of the same shape.
 
         Returns
         -------
-        values : numpy.ndarray of shape (n,)
+        values : numpy.ndarray of shape (n,) or (n, K)
             The expectation values.
         gradient : numpy.ndarray of shape (len(wrt),)
-            ``sum_i c_i * d<O>_i / d(parameter wrt[k])`` in the order of ``wrt``.
+            ``sum_i c_i * d<O>_i / d(parameter wrt[k])`` in the order of ``wrt`` (also summed
+            over the observables when there are several).
 
         Raises
         ------
@@ -310,8 +361,13 @@ class CompiledCircuit(ABC):
             raise NotSupportedError(self._gradient_unsupported_message())
         n = x.shape[0]
         if n == 0:
-            shape = (0, len(columns)) if row_weights is None else (len(columns),)
-            return np.zeros(0, dtype=np.float64), np.zeros(shape, dtype=np.float64)
+            if row_weights is not None:
+                shape: tuple[int, ...] = (len(columns),)
+            elif self.n_outputs is None:
+                shape = (0, len(columns))
+            else:
+                shape = (0, self.n_outputs, len(columns))
+            return np.zeros(self._out_shape(0)), np.zeros(shape, dtype=np.float64)
         if row_weights is None:
             value, gradient = self._value_and_gradient(x, columns)
         else:
@@ -319,8 +375,8 @@ class CompiledCircuit(ABC):
         value = np.asarray(value, dtype=np.float64)
         gradient = np.asarray(gradient, dtype=np.float64)
         used = ResourceUsage(
-            expectation_evaluations=n,
-            gradient_evaluations=n,
+            expectation_evaluations=n * self._outputs,
+            gradient_evaluations=n * self._outputs,
             circuit_executions=self.execution_cost(n, gradient=True, wrt=columns),
         )
         with _USAGE_LOCK:
@@ -329,13 +385,19 @@ class CompiledCircuit(ABC):
 
     @abstractmethod
     def _expectation(self, values: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Compute expectation values for validated ``values`` of shape (n, P), n >= 1."""
+        """Compute expectation values for validated ``values`` of shape (n, P), n >= 1.
+
+        Shape (n,), or (n, K) when ``n_outputs`` is not None.
+        """
 
     @abstractmethod
     def _value_and_gradient(
         self, values: NDArray[np.float64], wrt: tuple[int, ...]
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Compute values and gradients for validated inputs, n >= 1."""
+        """Values and gradients for validated inputs, n >= 1.
+
+        Shapes (n,) and (n, G), or (n, K) and (n, K, G) when ``n_outputs`` is not None.
+        """
 
     def _value_and_weighted_gradient(
         self,
@@ -349,7 +411,10 @@ class CompiledCircuit(ABC):
         """
         value, jacobian = self._value_and_gradient(values, wrt)
         weights = self._check_row_weights(row_weights, value)
-        return value, weights @ np.asarray(jacobian, dtype=np.float64)
+        jacobian = np.asarray(jacobian, dtype=np.float64)
+        if self.n_outputs is not None:
+            return value, np.einsum("nk,nkg->g", weights, jacobian)
+        return value, weights @ jacobian
 
     @staticmethod
     def _check_row_weights(
@@ -424,17 +489,19 @@ class ExpectationEngine(ABC):
     def compile(
         self,
         circuit: QuantumCircuit,
-        observable: SparsePauliOp,
+        observable: SparsePauliOp | Sequence[SparsePauliOp],
         parameters: Sequence[Parameter] | None = None,
     ) -> CompiledCircuit:
-        """Prepare a circuit and an observable for repeated evaluation.
+        """Prepare a circuit and an observable (or several) for repeated evaluation.
 
         Parameters
         ----------
         circuit : qiskit.QuantumCircuit
             The parameterised circuit, acting on the all-zero state.
-        observable : qiskit.quantum_info.SparsePauliOp
-            A Hermitian observable on the same number of qubits.
+        observable : SparsePauliOp or list/tuple of SparsePauliOp
+            A Hermitian observable on the same number of qubits, or a non-empty list or tuple
+            of them. A sequence gives a compiled circuit with ``n_outputs = K`` whose results
+            carry an output axis (see :class:`CompiledCircuit`).
         parameters : sequence of qiskit.circuit.Parameter, optional
             Column order of the ``values`` arrays. Must contain every parameter of the circuit
             (extra parameters are allowed and have zero gradient). Defaults to

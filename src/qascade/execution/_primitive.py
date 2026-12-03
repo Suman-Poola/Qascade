@@ -21,7 +21,8 @@ from qascade.execution._analysis import (
     ROTATION_GATES,
     CircuitAnalysis,
     analyze_circuit,
-    check_observable,
+    check_observables,
+    count_measurement_bases,
 )
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, _positive_int
 
@@ -43,12 +44,15 @@ _CACHEABLE_MODULES = (
 )
 
 
-def _structure_key(circuit: QuantumCircuit, observable: SparsePauliOp) -> tuple[Any, ...] | None:
+def _structure_key(
+    circuit: QuantumCircuit, observables: Sequence[SparsePauliOp]
+) -> tuple[Any, ...] | None:
     """Describe, as a hashable key, everything a pass manager result depends on, or ``None``.
 
     The key lists everything a transpilation can depend on: the registers, the global phase,
     every instruction (class, name, numeric or symbolic parameters, qubit and clbit positions)
-    and the observable (Pauli labels and exact coefficient bytes). Parameters are identified by
+    and the observables (for each, in order, Pauli labels and exact coefficient bytes).
+    Parameters are identified by
     name, because that is how compiled circuits are bound. ``None`` means "do not cache": the
     circuit has something the key cannot describe exactly (a custom gate whose definition may
     differ, matrix or block parameters, classical conditions or a layout).
@@ -92,8 +96,7 @@ def _structure_key(circuit: QuantumCircuit, observable: SparsePauliOp) -> tuple[
         tuple((r.name, r.size) for r in circuit.cregs),
         str(phase) if isinstance(phase, ParameterExpression) else repr(float(phase)),
         tuple(instructions),
-        tuple(observable.paulis.to_labels()),
-        observable.coeffs.tobytes(),
+        tuple((tuple(o.paulis.to_labels()), o.coeffs.tobytes()) for o in observables),
     )
 
 
@@ -140,7 +143,7 @@ class _TranspileCache:
                 entry = self._entries.get(key)
                 if entry is not None and entry[0]() is pass_manager:
                     self._entries.move_to_end(key)
-                    return entry[1].copy(), entry[2].copy()
+                    return entry[1].copy(), tuple(o.copy() for o in entry[2])
                 waiting = self._pending.get(key)
                 if waiting is None:
                     event = self._pending[key] = threading.Event()
@@ -149,7 +152,11 @@ class _TranspileCache:
         try:
             isa, isa_observable = build()
             with self._lock:
-                self._entries[key] = (reference, isa.copy(), isa_observable.copy())
+                self._entries[key] = (
+                    reference,
+                    isa.copy(),
+                    tuple(o.copy() for o in isa_observable),
+                )
                 self._entries.move_to_end(key)
                 while len(self._entries) > self.maxsize:
                     self._entries.popitem(last=False)
@@ -200,28 +207,40 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
     ----------
     circuit : qiskit.QuantumCircuit
         The circuit as given.
-    observable : qiskit.quantum_info.SparsePauliOp
-        The simplified observable with real coefficients, on the circuit's qubits.
+    observable : qiskit.quantum_info.SparsePauliOp or tuple of SparsePauliOp
+        The simplified observable with real coefficients, on the circuit's qubits (a tuple of
+        them when compiled with a sequence of observables).
+    observables : tuple of qiskit.quantum_info.SparsePauliOp
+        The same as a tuple, a one-tuple for a single observable.
     isa_circuit : qiskit.QuantumCircuit
         The circuit actually sent to the estimator: when gradients are supported this is the
         rewritten circuit (one internal parameter per rotation occurrence), transpiled by the
         pass manager if one was given.
-    isa_observable : qiskit.quantum_info.SparsePauliOp
-        The observable with the transpiled layout applied.
+    isa_observable : qiskit.quantum_info.SparsePauliOp or tuple of SparsePauliOp
+        The observable (or the tuple of observables) with the transpiled layout applied.
+    isa_observables : tuple of qiskit.quantum_info.SparsePauliOp
+        The same as a tuple, a one-tuple for a single observable.
     """
 
     def __init__(
         self,
         engine: PrimitiveEngine,
         circuit: QuantumCircuit,
-        observable: SparsePauliOp,
+        observable: SparsePauliOp | Sequence[SparsePauliOp],
         parameters: Sequence[Parameter] | None,
     ) -> None:
         analysis = analyze_circuit(circuit, parameters)
-        super().__init__(analysis.parameters, analysis.shift_counts)
+        checked, n_outputs = check_observables(observable, analysis.num_qubits)
+        super().__init__(
+            analysis.parameters,
+            analysis.shift_counts,
+            n_outputs,
+            1 if n_outputs is None else count_measurement_bases(checked),
+        )
         self._engine = engine
         self.circuit = circuit
-        self.observable = check_observable(observable, analysis.num_qubits)
+        self.observables = checked
+        self.observable = checked[0] if n_outputs is None else checked
         blocker = analysis.gradient_blocker
         self._gradient_reason: str | None = None if blocker is None else blocker.reason
 
@@ -240,23 +259,23 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
         pass_manager = engine.pass_manager
         if pass_manager is None:
             isa = target
-            isa_observable = self.observable
+            isa_observables = checked
         else:
-            mapped_observable = self.observable
 
             def transpile() -> tuple[Any, Any]:
                 transpiled = pass_manager.run(target)
                 if transpiled.layout is not None:
-                    mapped = mapped_observable.apply_layout(transpiled.layout)
+                    mapped = tuple(o.apply_layout(transpiled.layout) for o in checked)
                 else:
-                    mapped = mapped_observable.apply_layout(None, transpiled.num_qubits)
+                    mapped = tuple(o.apply_layout(None, transpiled.num_qubits) for o in checked)
                 return transpiled, mapped
 
-            isa, isa_observable = _TRANSPILE_CACHE.get_or_build(
-                pass_manager, _structure_key(target, self.observable), transpile
+            isa, isa_observables = _TRANSPILE_CACHE.get_or_build(
+                pass_manager, _structure_key(target, checked), transpile
             )
         self.isa_circuit = isa
-        self.isa_observable = isa_observable
+        self.isa_observables = tuple(isa_observables)
+        self.isa_observable = self.isa_observables[0] if n_outputs is None else self.isa_observables
 
         # Bind by name: transpilation may reorder or drop parameters.
         isa_columns: list[int] = []
@@ -291,7 +310,13 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
         return self._internal(values) if self.supports_gradient else values
 
     def _run(self, source_rows: _Float) -> _Float:
-        """Evaluate the expectation for each row of source values, chunked into PUBs."""
+        """Evaluate the expectation for each row of source values, chunked into PUBs.
+
+        Returns shape (rows,), or (rows, K) with a sequence of observables. Each PUB holds at
+        most ``max_batch_size`` rows (not rows times K): the K observables of a row are
+        broadcast against its parameter set inside the same PUB.
+        """
+        multi = self.n_outputs is not None
         rows = source_rows[:, self._isa_columns]
         total = rows.shape[0]
         chunk = self._engine.max_batch_size or total
@@ -305,19 +330,29 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
             block = rows[start : start + chunk]
             if block.shape[1] == 0:
                 # Some primitives mishandle empty bindings; broadcast the observable instead.
-                pub: tuple[Any, ...] = (self.isa_circuit, [self.isa_observable] * len(block))
+                if multi:
+                    pub: tuple[Any, ...] = (
+                        self.isa_circuit,
+                        [list(self.isa_observables)] * len(block),
+                    )
+                else:
+                    pub = (self.isa_circuit, [self.isa_observable] * len(block))
+            elif multi:
+                # Observables (K,) against values (N, 1, P): evs of shape (N, K).
+                pub = (self.isa_circuit, list(self.isa_observables), block[:, None, :])
             else:
                 pub = (self.isa_circuit, self.isa_observable, block)
             jobs.append(estimator.run([pub], **options))
             sizes.append(len(block))
         results = []
         for job, size in zip(jobs, sizes, strict=True):
-            evs = np.asarray(job.result()[0].data.evs, dtype=np.float64).reshape(-1)
-            if evs.shape[0] != size:
+            flat = np.asarray(job.result()[0].data.evs, dtype=np.float64).reshape(-1)
+            if flat.shape[0] != size * (self.n_outputs or 1):
                 raise RuntimeError(
-                    f"the estimator returned {evs.shape[0]} expectation values for a PUB of "
-                    f"{size} parameter sets."
+                    f"the estimator returned {flat.shape[0]} expectation values for a PUB of "
+                    f"{size} parameter sets and {self.n_outputs or 1} observable(s)."
                 )
+            evs = flat.reshape(size, -1) if multi else flat
             results.append(evs)
         return np.concatenate(results)
 
@@ -339,6 +374,13 @@ class PrimitiveCompiledCircuit(CompiledCircuit):
         sets[:, 1 + 2 * k, shifted] += _SHIFT
         sets[:, 2 + 2 * k, shifted] -= _SHIFT
         flat = sets.reshape(n * (1 + 2 * num_shifted), internal.shape[1])
+        if self.n_outputs is not None:
+            multi_evs = self._run(flat).reshape(n, 1 + 2 * num_shifted, self.n_outputs)
+            chain = np.zeros((num_shifted, len(wrt)), dtype=np.float64)
+            for row, g in enumerate(shifted):
+                chain[row, position[int(self._columns[g])]] = self._slopes[g]
+            half = 0.5 * (multi_evs[:, 1::2] - multi_evs[:, 2::2])  # (n, shifted, K)
+            return multi_evs[:, 0], np.einsum("nsk,sg->nkg", half, chain)
         evs = self._run(flat).reshape(n, 1 + 2 * num_shifted)
         derivative = 0.5 * (evs[:, 1::2] - evs[:, 2::2])
         # Chain rule: d<O>/dp_j = sum over occurrences g of p_j of a_g * d<O>/d(theta_g).
@@ -375,7 +417,8 @@ class PrimitiveEngine(ExpectationEngine):
         ``estimator.run``. ``None`` uses the estimator's default.
     max_batch_size : int, optional
         Largest number of parameter sets per PUB; each PUB is sent as its own job. ``None``
-        sends everything in one PUB.
+        sends everything in one PUB. With a sequence of observables the limit still counts
+        parameter sets (rows), not rows times observables.
 
     Examples
     --------
@@ -437,18 +480,21 @@ class PrimitiveEngine(ExpectationEngine):
     def compile(
         self,
         circuit: QuantumCircuit,
-        observable: SparsePauliOp,
+        observable: SparsePauliOp | Sequence[SparsePauliOp],
         parameters: Sequence[Parameter] | None = None,
     ) -> PrimitiveCompiledCircuit:
-        """Prepare a circuit and an observable for repeated evaluation.
+        """Prepare a circuit and an observable (or several) for repeated evaluation.
 
         Parameters
         ----------
         circuit : qiskit.QuantumCircuit
             The circuit. Any circuit the estimator accepts can be evaluated; gradients need
             shift-compatible gates (see :attr:`CompiledCircuit.supports_gradient`).
-        observable : qiskit.quantum_info.SparsePauliOp
-            A Hermitian observable on the circuit's (virtual) qubits.
+        observable : SparsePauliOp or list/tuple of SparsePauliOp
+            A Hermitian observable on the circuit's (virtual) qubits, or a non-empty list or
+            tuple of them. A sequence is sent as one PUB per batch with the observables
+            broadcast against the parameter sets, so results carry an output axis (see
+            :class:`CompiledCircuit`).
         parameters : sequence of qiskit.circuit.Parameter, optional
             Column order of the ``values`` arrays. Must contain every circuit parameter;
             extra parameters are allowed and get zero gradient. Defaults to

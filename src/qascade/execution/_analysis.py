@@ -41,6 +41,8 @@ __all__ = [
     "Rotation",
     "analyze_circuit",
     "check_observable",
+    "check_observables",
+    "count_measurement_bases",
     "resolve_parameters",
 ]
 
@@ -272,6 +274,48 @@ def check_observable(observable: Any, num_qubits: int) -> Any:
             "complex. Expectation values are only defined here for Hermitian observables."
         )
     return SparsePauliOp(simplified.paulis, coeffs.real.astype(np.float64))
+
+
+def check_observables(
+    observable: Any, num_qubits: int
+) -> tuple[tuple[SparsePauliOp, ...], int | None]:
+    """Validate one observable or a non-empty list/tuple of them.
+
+    Returns
+    -------
+    observables : tuple of SparsePauliOp
+        Every observable validated with :func:`check_observable` (a one-tuple for a single
+        observable).
+    n_outputs : int or None
+        ``None`` for a single observable, the sequence length for a list or tuple.
+    """
+    if isinstance(observable, (list, tuple)):
+        if len(observable) == 0:
+            raise ValueError(
+                "observable must be one observable or a non-empty sequence of observables; "
+                "got an empty sequence."
+            )
+        return tuple(check_observable(o, num_qubits) for o in observable), len(observable)
+    return (check_observable(observable, num_qubits),), None
+
+
+def count_measurement_bases(observables: Sequence[SparsePauliOp]) -> int:
+    """Count the qubit-wise-commuting groups needed to measure all observables together.
+
+    The union of the non-identity Pauli terms of every observable is grouped with
+    ``SparsePauliOp.group_commuting(qubit_wise=True)``; the result is at least 1. For example
+    single-qubit ``Z`` observables on distinct qubits need one basis, and adding an ``X`` term
+    needs a second.
+    """
+    labels: dict[str, None] = {}
+    for obs in observables:
+        for label in obs.paulis.to_labels():
+            if set(label) != {"I"}:
+                labels[label] = None
+    if not labels:
+        return 1
+    groups = SparsePauliOp(list(labels)).group_commuting(qubit_wise=True)
+    return max(1, len(groups))
 
 
 def _as_real(value: Any) -> float | None:
