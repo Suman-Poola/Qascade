@@ -30,7 +30,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import Any, ClassVar, NamedTuple
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -372,7 +372,7 @@ class BaseOptimizer(BaseEstimator, ABC):  # type: ignore[misc]
 
 
 class Adam(BaseOptimizer):
-    """Adam (Kingma and Ba, 2015) with best-iterate tracking and early stopping.
+    """Adam (Kingma and Ba, 2015) with step schedules, gradient clipping and early stopping.
 
     Each iteration calls ``value_and_gradient`` once at the current iterate, records the value
     in ``history``, then takes an Adam step. The returned iterate is the one with the lowest
@@ -395,6 +395,20 @@ class Adam(BaseOptimizer):
         Minimum improvement of the best value that resets the no-change counter.
     n_iter_no_change : int or None, default=10
         Patience for early stopping; ``None`` disables it.
+    schedule : {"cosine", "exponential"}, callable or None, default=None
+        Multiplier of ``learning_rate`` at iteration ``t = 0, 1, ...`` (counted from 0, with
+        ``max_iter`` iterations in all). ``None`` keeps the step constant. ``"cosine"`` uses
+        ``0.5 * (1 + cos(pi * t / max_iter))``, falling from 1 to about 0 over the run.
+        ``"exponential"`` uses ``decay ** t``. A callable ``schedule(t, max_iter)`` returns the
+        multiplier, which must be finite and non-negative; otherwise ``ValueError`` names the
+        iteration.
+    clip_norm : float or None, default=None
+        Positive. Before the moment updates, a gradient whose Euclidean norm exceeds
+        ``clip_norm`` is rescaled to that norm, keeping its direction. ``None`` disables
+        clipping.
+    decay : float, default=0.95
+        Per-iteration factor in (0, 1], used only with ``schedule="exponential"``. It is
+        validated whatever the schedule.
 
     Examples
     --------
@@ -416,6 +430,9 @@ class Adam(BaseOptimizer):
         epsilon: float = 1e-8,
         tol: float = 0.0,
         n_iter_no_change: int | None = 10,
+        schedule: Literal["cosine", "exponential"] | Callable[[int, int], float] | None = None,
+        clip_norm: float | None = None,
+        decay: float = 0.95,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_iter = max_iter
@@ -424,6 +441,9 @@ class Adam(BaseOptimizer):
         self.epsilon = epsilon
         self.tol = tol
         self.n_iter_no_change = n_iter_no_change
+        self.schedule = schedule
+        self.clip_norm = clip_norm
+        self.decay = decay
 
     def _validate_params(self) -> None:
         _positive(self.learning_rate, "learning_rate")
@@ -434,6 +454,46 @@ class Adam(BaseOptimizer):
         _non_negative(self.tol, "tol")
         if self.n_iter_no_change is not None:
             _integer(self.n_iter_no_change, "n_iter_no_change", 1)
+        if self.schedule is not None and not callable(self.schedule):
+            if not isinstance(self.schedule, str):
+                raise TypeError(
+                    "schedule must be None, 'cosine', 'exponential' or a callable, got "
+                    f"{type(self.schedule).__name__}."
+                )
+            if self.schedule not in ("cosine", "exponential"):
+                raise ValueError(
+                    "schedule must be None, 'cosine', 'exponential' or a callable, got "
+                    f"{self.schedule!r}."
+                )
+        if self.clip_norm is not None:
+            _positive(self.clip_norm, "clip_norm")
+        decay = _real(self.decay, "decay")
+        if not 0 < decay <= 1:
+            raise ValueError(f"decay must be in (0, 1], got {decay}.")
+
+    def _step_multiplier(self, t: int) -> float | None:
+        """Return the schedule's multiplier of the step at iteration ``t`` (None: constant)."""
+        schedule = self.schedule
+        if schedule is None:
+            return None
+        if isinstance(schedule, str):
+            if schedule == "cosine":
+                return 0.5 * (1.0 + math.cos(math.pi * t / int(self.max_iter)))
+            return float(self.decay) ** t
+        raw = schedule(t, int(self.max_iter))
+        try:
+            multiplier = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"schedule must return a number; it returned {raw!r} at iteration {t} "
+                "(counted from 0)."
+            ) from exc
+        if not math.isfinite(multiplier) or multiplier < 0:
+            raise ValueError(
+                "schedule must return a finite, non-negative multiplier; it returned "
+                f"{multiplier} at iteration {t} (counted from 0)."
+            )
+        return multiplier
 
     def _run(
         self,
@@ -450,6 +510,7 @@ class Adam(BaseOptimizer):
             float(self.tol),
         )
         patience = self.n_iter_no_change
+        clip = None if self.clip_norm is None else float(self.clip_norm)
         m = np.zeros_like(x)
         v = np.zeros_like(x)
         best_x, best_value = x.copy(), math.inf
@@ -473,11 +534,17 @@ class Adam(BaseOptimizer):
                     f"{patience} iterations."
                 )
                 break
+            if clip is not None:
+                norm = float(np.linalg.norm(gradient))
+                if norm > clip:
+                    gradient = gradient * (clip / norm)
             m = beta1 * m + (1.0 - beta1) * gradient
             v = beta2 * v + (1.0 - beta2) * gradient * gradient
             m_hat = m / (1.0 - beta1 ** (k + 1))
             v_hat = v / (1.0 - beta2 ** (k + 1))
-            x = x - lr * m_hat / (np.sqrt(v_hat) + eps)
+            multiplier = self._step_multiplier(k)
+            step = lr if multiplier is None else lr * multiplier
+            x = x - step * m_hat / (np.sqrt(v_hat) + eps)
         else:
             value = objective.value(x)
             if value < best_value:

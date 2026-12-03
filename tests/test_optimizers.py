@@ -11,6 +11,7 @@ import pytest
 from sklearn.base import clone
 
 from qascade import optimizers
+from qascade.learners import QNNRegressor
 from qascade.optimizers import (
     SPSA,
     Adam,
@@ -247,6 +248,132 @@ def test_adam_final_evaluation_can_win() -> None:
     assert res.n_function_evaluations == 1
 
 
+def _reference_adam_history(
+    vg: Any, x0: np.ndarray, lr: float, max_iter: int, beta1: float, beta2: float, eps: float
+) -> list[float]:
+    """Today's Adam update rule, written out, without schedules or clipping."""
+    x = x0.copy()
+    m = np.zeros_like(x)
+    v = np.zeros_like(x)
+    history = []
+    for k in range(max_iter):
+        value, gradient = vg(x)
+        history.append(value)
+        m = beta1 * m + (1.0 - beta1) * gradient
+        v = beta2 * v + (1.0 - beta2) * gradient * gradient
+        m_hat = m / (1.0 - beta1 ** (k + 1))
+        v_hat = v / (1.0 - beta2 ** (k + 1))
+        x = x - lr * m_hat / (np.sqrt(v_hat) + eps)
+    return history
+
+
+def test_adam_defaults_are_bit_identical() -> None:
+    x0 = np.array([-0.7, 1.3, 0.2])
+    expected = _reference_adam_history(quad_vg, x0, 0.1, 25, 0.9, 0.999, 1e-8)
+    res = Adam(learning_rate=0.1, max_iter=25, n_iter_no_change=None).minimize(
+        quad, x0, value_and_gradient=quad_vg
+    )
+    assert res.history == expected  # exact float equality, not approx
+    explicit = Adam(
+        learning_rate=0.1, max_iter=25, n_iter_no_change=None, schedule=None, clip_norm=None
+    ).minimize(quad, x0, value_and_gradient=quad_vg)
+    np.testing.assert_array_equal(explicit.x, res.x)
+    assert explicit.history == res.history
+
+
+def _linear_run(schedule: Any, n: int, lr: float = 0.5, **kwargs: Any) -> Any:
+    """Adam on f(x) = x with beta1 = beta2 = 0: each step is lr * g / (|g| + eps), g = 1."""
+
+    def f(x: np.ndarray) -> float:
+        return float(x[0])
+
+    def vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(x[0]), np.array([1.0])
+
+    return Adam(
+        learning_rate=lr,
+        max_iter=n,
+        beta1=0.0,
+        beta2=0.0,
+        epsilon=1e-12,
+        n_iter_no_change=None,
+        schedule=schedule,
+        **kwargs,
+    ).minimize(f, np.zeros(1), value_and_gradient=vg)
+
+
+@pytest.mark.parametrize(
+    ("schedule", "kwargs", "multiplier"),
+    [
+        (None, {}, lambda t, n: 1.0),
+        ("cosine", {}, lambda t, n: 0.5 * (1.0 + np.cos(np.pi * t / n))),
+        ("exponential", {"decay": 0.8}, lambda t, n: 0.8**t),
+        ("exponential", {"decay": 1.0}, lambda t, n: 1.0),
+    ],
+)
+def test_schedule_multipliers(schedule: Any, kwargs: dict[str, Any], multiplier: Any) -> None:
+    n, lr = 8, 0.5
+    res = _linear_run(schedule, n, lr, **kwargs)
+    # history[t] = x_t, so the step taken at iteration t is history[t] - history[t + 1]
+    steps = -np.diff(res.history)
+    np.testing.assert_allclose(steps, [lr * multiplier(t, n) for t in range(n - 1)], rtol=1e-9)
+
+
+def test_callable_schedule_gets_t_and_max_iter() -> None:
+    calls: list[tuple[int, int]] = []
+    multipliers = [1.0, 0.0, 2.0, 0.5]
+
+    def schedule(t: int, max_iter: int) -> float:
+        calls.append((t, max_iter))
+        return multipliers[t]
+
+    res = _linear_run(schedule, 4, 0.5)
+    assert calls == [(0, 4), (1, 4), (2, 4), (3, 4)]
+    # a zero multiplier leaves the iterate where it is; a multiplier above one is allowed
+    np.testing.assert_allclose(-np.diff(res.history), [0.5, 0.0, 1.0], rtol=1e-9)
+
+
+@pytest.mark.parametrize("bad", [-0.5, float("nan"), float("inf"), "fast", None])
+def test_callable_schedule_invalid_output(bad: Any) -> None:
+    def schedule(t: int, max_iter: int) -> Any:
+        return 1.0 if t < 2 else bad
+
+    with pytest.raises(ValueError, match="iteration 2"):
+        _linear_run(schedule, 5)
+
+
+@pytest.mark.parametrize(
+    ("gradient", "expected_gradient"),
+    [((30.0, 40.0), (3.0, 4.0)), ((0.3, 0.4), (0.3, 0.4))],
+)
+def test_clip_norm_rescales_only_large_gradients(
+    gradient: tuple[float, float], expected_gradient: tuple[float, float]
+) -> None:
+    # epsilon = 1 makes the first step gradient / (|gradient| + 1), linear in the gradient
+    g = np.array(gradient)
+    seen: list[np.ndarray] = []
+
+    def callback(iteration: int, x: np.ndarray, value: float) -> None:
+        seen.append(x)
+
+    def vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(g @ x), g
+
+    res = Adam(
+        learning_rate=1.0,
+        max_iter=2,
+        beta1=0.0,
+        beta2=0.0,
+        epsilon=1.0,
+        n_iter_no_change=None,
+        clip_norm=5.0,
+    ).minimize(lambda x: float(g @ x), np.zeros(2), value_and_gradient=vg, callback=callback)
+    # the callback at iteration 2 sees the iterate after one step
+    c = np.array(expected_gradient)
+    np.testing.assert_allclose(seen[1], -c / (np.abs(c) + 1.0), rtol=1e-12)
+    assert res.n_iter == 2
+
+
 def test_spsa_counts_with_calibration() -> None:
     counter = Counter()
     res = SPSA(max_iter=10, calibration_steps=4).minimize(counter.fun(quad), np.zeros(3), rng=0)
@@ -406,9 +533,24 @@ def test_clone_and_pickle(optimizer: BaseOptimizer) -> None:
 def test_get_params_names() -> None:
     assert set(Adam().get_params()) == {
         "learning_rate", "max_iter", "beta1", "beta2", "epsilon", "tol", "n_iter_no_change",
+        "schedule", "clip_norm", "decay",
     }  # fmt: skip
     assert set(ScipyOptimizer().get_params()) == {"method", "max_iter", "tol", "options"}
     assert "learning_rate" in SPSA().get_params()
+
+
+def test_clone_keeps_schedule_and_clip_norm() -> None:
+    def schedule(t: int, max_iter: int) -> float:
+        return 1.0
+
+    opt = Adam(schedule="exponential", clip_norm=1.0, decay=0.9)
+    cloned = clone(opt)
+    assert cloned.get_params() == opt.get_params()
+    assert cloned.get_params()["schedule"] == "exponential"
+    assert cloned.get_params()["clip_norm"] == 1.0
+    assert pickle.loads(pickle.dumps(opt)).get_params() == opt.get_params()
+    # a callable schedule is kept as it is by clone
+    assert clone(Adam(schedule=schedule)).get_params()["schedule"] is schedule
 
 
 def test_init_does_not_validate() -> None:
@@ -446,6 +588,15 @@ def test_requires_and_accepts_gradient() -> None:
         (Adam(epsilon=0.0), ValueError, "epsilon"),
         (Adam(tol=-1.0), ValueError, "tol must be non-negative"),
         (Adam(n_iter_no_change=0), ValueError, "n_iter_no_change"),
+        (Adam(schedule="linear"), ValueError, "schedule must be None"),
+        (Adam(schedule=3), TypeError, "schedule must be None"),
+        (Adam(clip_norm=0.0), ValueError, "clip_norm must be positive"),
+        (Adam(clip_norm=-1.0), ValueError, "clip_norm must be positive"),
+        (Adam(clip_norm="1"), TypeError, "real number"),
+        (Adam(decay=0.0), ValueError, r"decay must be in \(0, 1\]"),
+        (Adam(decay=1.5), ValueError, r"decay must be in \(0, 1\]"),
+        (Adam(decay=float("nan")), ValueError, "finite"),
+        (Adam(decay=True), TypeError, "real number"),
         (SPSA(max_iter=0), ValueError, "max_iter must be at least 1"),
         (SPSA(learning_rate=-1.0), ValueError, "learning_rate must be positive"),
         (SPSA(perturbation=0.0), ValueError, "perturbation must be positive"),
@@ -581,6 +732,18 @@ def test_get_optimizer_errors() -> None:
         get_optimizer(3)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="learning_rate must be positive"):
         get_optimizer("adam", learning_rate=-1)
+
+
+def test_qnn_regressor_fits_with_schedule_and_clipping() -> None:
+    X = np.linspace(-1.0, 1.0, 12).reshape(-1, 1)
+    y = np.cos(np.pi * X[:, 0])
+    # with an optimiser instance, QNNRegressor uses the instance's max_iter
+    adam = Adam(schedule="cosine", clip_norm=1.0, max_iter=5)
+    model = QNNRegressor(n_qubits=2, optimizer=adam, random_state=0).fit(X, y)
+    assert 1 <= model.n_iter_ <= 5
+    assert np.all(np.isfinite(model.loss_curve_))
+    assert np.all(np.isfinite(model.predict(X)))
+    assert clone(model).optimizer.get_params() == adam.get_params()
 
 
 def test_docstring_examples() -> None:
