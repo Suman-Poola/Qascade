@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pickle
+
 import numpy as np
 import pytest
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.datasets import load_iris, make_classification, make_regression
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.exceptions import NotFittedError
@@ -657,3 +659,16 @@ def test_validation_set_with_warm_start_and_monitor(regression_data):
     assert not np.allclose(model.validation_score_[:4], first)
     expected = [np.mean((y[150:] - p) ** 2) / 2 for p in model.staged_predict(X[150:])]
     np.testing.assert_allclose(model.validation_score_, expected)
+
+
+def test_classifier_pickled_before_class_weight_loads_with_default():
+    X, y = make_classification(40, random_state=0)
+    model = QNNBoostClassifier(
+        n_estimators=2, weak_learner=DecisionTreeRegressor(max_depth=1), random_state=0
+    ).fit(X, y)
+    state = model.__getstate__()
+    del state["class_weight"]  # as saved before class_weight existed
+    old = QNNBoostClassifier.__new__(QNNBoostClassifier)
+    old.__setstate__(state)
+    assert clone(old).get_params()["class_weight"] is None
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(old)).predict(X), model.predict(X))

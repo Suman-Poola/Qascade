@@ -1648,6 +1648,11 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         )
         self.class_weight = class_weight
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Models saved before ``class_weight`` existed get its default, so that ``get_params``
+        # and ``clone`` work on them.
+        super().__setstate__({"class_weight": None, **state})
+
     def __sklearn_tags__(self) -> Any:
         tags = super().__sklearn_tags__()
         tags.classifier_tags.multi_class = True

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Quantile and Poisson losses for `QNNBoostRegressor`: `QuantileLoss(alpha)` and
+  `PoissonLoss` (log link: `predict` returns `exp` of the raw score), also as
+  `loss="quantile"` and `loss="poisson"`. `BaseLoss.inverse_link` maps raw scores to
+  predictions and is the identity for the other losses.
+- `QNNBoostClassifier(class_weight=None | "balanced" | dict)`, as in scikit-learn.
+- A user-supplied validation set for early stopping: `fit(..., X_val=, y_val=,
+  sample_weight_val=)` on both boosters, as in scikit-learn's histogram gradient boosting.
 - `SequentialMinimizer` (`optimizer="sequential"`, alias `"rotosolve"`), a gradient-free
   optimiser with no learning rate. For one weight at a time it reconstructs the loss from
   `2K + 1` evaluations and moves to its minimum. The learners set `frequency="auto"` from

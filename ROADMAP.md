@@ -134,8 +134,8 @@ Models:
     simulator needs each angle to be affine in one parameter.
 - **Cheaper multiclass.** One circuit read out with K observables per stage instead of K
   circuits, which needs about K times fewer circuit executions.
-- **In progress. Losses:** quantile and Poisson.
-- **In progress. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
+- **Done. Losses:** quantile and Poisson.
+- **Done. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Optimisers:** learning-rate schedules, gradient clipping, and Rotosolve-style sequential
   minimisation, which needs no learning rate. Done: schedules and clipping for Adam, and
   sequential minimisation (`SequentialMinimizer`).
