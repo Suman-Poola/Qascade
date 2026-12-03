@@ -68,7 +68,7 @@ def test_manifest(tmp_path: Path, data: Any) -> None:
     assert manifest["versions"]["qascade"] == ser.__version__
     assert manifest["params"]["n_estimators"] == 5
     assert "DecisionTreeRegressor" in manifest["params"]["weak_learner"]
-    assert manifest["params"]["estimator"] is None
+    assert manifest["params"]["estimator"] == "deprecated"
 
 
 def test_not_a_zip(tmp_path: Path) -> None:
@@ -184,11 +184,11 @@ def test_reattach_to_booster_and_learners(tmp_path: Path, data: Any) -> None:
     save_model(model, path)
     eng, pm = object(), object()
     plain = load_model(path)
-    assert plain.estimator is None
     assert all(lr.estimator is None for stage in plain.estimators_ for lr in stage)
     loaded = load_model(path, estimator=eng, pass_manager=pm)
-    assert loaded.estimator is eng
-    assert loaded.pass_manager is pm
+    # The booster's deprecated backend parameters stay unset; only its learners are attached.
+    assert loaded.estimator == "deprecated"
+    assert loaded.pass_manager == "deprecated"
     for stage in loaded.estimators_:
         for learner in stage:
             assert learner.estimator is eng
@@ -209,6 +209,7 @@ def test_unpicklable_booster_backend_is_not_written(tmp_path: Path, data: Any) -
     X, _, _ = data
     model = _regressor(data)
     backend = _Unpicklable()
+    # Boosters written by 0.1.0rc1 (and the deprecated parameters) still hold a backend.
     model.set_params(estimator=backend, pass_manager=_Unpicklable())
     path = tmp_path / "m.zip"
     save_model(model, path)

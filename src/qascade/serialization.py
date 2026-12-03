@@ -63,17 +63,26 @@ def _major_minor(version: str) -> tuple[str, ...]:
     return tuple(version.split(".")[:2])
 
 
+def _is_deprecated_default(value: Any) -> bool:
+    """Whether a parameter still has the ``"deprecated"`` default (it was never set)."""
+    return isinstance(value, str) and value == "deprecated"
+
+
 def _without_backends(model: Any) -> Any:
     """Return ``model`` itself, or a shallow copy with backend parameters set to ``None``."""
     if not hasattr(model, "get_params"):
         return model
     params = model.get_params(deep=False)
-    if all(params.get(name) is None for name in _BACKEND_PARAMS):
+    held = [
+        name
+        for name in _BACKEND_PARAMS
+        if params.get(name) is not None and not _is_deprecated_default(params[name])
+    ]
+    if not held:
         return model
     clean = copy.copy(model)
-    for name in _BACKEND_PARAMS:
-        if name in params:
-            setattr(clean, name, None)
+    for name in held:
+        setattr(clean, name, None)
     return clean
 
 
@@ -212,7 +221,9 @@ def _attach(model: Any, estimator: Any, pass_manager: Any) -> None:
     if hasattr(model, "get_params"):
         params = model.get_params(deep=False)
         for name, value in (("estimator", estimator), ("pass_manager", pass_manager)):
-            if name in params:
+            # A booster's deprecated backend parameters stay unset; its learners are
+            # re-attached below.
+            if name in params and not _is_deprecated_default(params[name]):
                 setattr(model, name, value)
     if hasattr(model, "attach"):
         model.attach(estimator=estimator, pass_manager=pass_manager)

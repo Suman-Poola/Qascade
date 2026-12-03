@@ -10,10 +10,11 @@ functional gradient boosting::
     gamma_m = argmin_g sum_i w_i L(y_i, F_{m-1}(x_i) + g h_m(x_i))  (line search)
     F_m(x)  = F_{m-1}(x) + learning_rate * gamma_m * h_m(x)
 
-The weak learner is any scikit-learn regressor. With ``weak_learner=None`` a
-``qascade.learners.QNNRegressor`` is built from the convenience parameters (``n_qubits`` to
-``precision``); a classical regressor such as ``DecisionTreeRegressor(max_depth=2)`` gives a
-like-for-like classical control under identical boosting logic.
+The weak learner is any scikit-learn regressor. With ``weak_learner=None`` it is a
+``qascade.learners.QNNRegressor`` with its default settings; configure it by passing
+``weak_learner=QNNRegressor(n_qubits=6, max_iter=50)``. A classical regressor such as
+``DecisionTreeRegressor(max_depth=2)`` gives a like-for-like classical control under
+identical boosting logic.
 
 The first line of this module tells mypy that subclassing scikit-learn classes is fine:
 scikit-learn ships no type information, so its base classes are ``Any`` to the type checker.
@@ -24,6 +25,7 @@ from __future__ import annotations
 import copy
 import importlib
 import time
+import warnings
 from collections.abc import Callable, Iterator, Sequence
 from functools import reduce
 from numbers import Integral, Real
@@ -37,7 +39,13 @@ from scipy.optimize import minimize
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin, _fit_context, clone
 from sklearn.model_selection import train_test_split
 from sklearn.tree import BaseDecisionTree
-from sklearn.utils._param_validation import HasMethods, Interval, RealNotInt, StrOptions
+from sklearn.utils._param_validation import (
+    HasMethods,
+    Hidden,
+    Interval,
+    RealNotInt,
+    StrOptions,
+)
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     _check_sample_weight,
@@ -90,10 +98,11 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     Notes
     -----
     ``check_non_transformer_estimators_n_iter`` expects every estimator with a ``max_iter``
-    parameter to report ``n_iter_``. Here ``max_iter`` is the optimiser budget of the default
-    QCNN weak learner, not an iteration limit of the booster, so an ``n_iter_`` would be
-    misleading; the number of fitted stages is ``n_estimators_``, as in scikit-learn's
-    ``GradientBoostingRegressor``.
+    parameter to report ``n_iter_``. The boosters still carry ``max_iter`` as a parameter
+    deprecated in 0.2 (it forwards to the default QCNN learner), but it is not an iteration
+    limit of the booster, so an ``n_iter_`` would be misleading; the number of fitted stages
+    is ``n_estimators_``, as in scikit-learn's ``GradientBoostingRegressor``. The excusal goes
+    when the parameter is removed in 1.0.
 
     ``check_sample_weight_equivalence_on_dense_data`` is excused for both boosters when the
     weak learner is a decision tree. Pseudo-residuals are not integers, so the weighted and
@@ -114,8 +123,8 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
     """
     failed = {
         "check_non_transformer_estimators_n_iter": (
-            "max_iter configures the default QCNN weak learner's optimiser, not the booster; "
-            "the number of boosting stages is reported as n_estimators_."
+            "max_iter is a deprecated forwarding parameter of the default QCNN learner, not "
+            "an iteration limit of the booster; the number of stages is n_estimators_."
         )
     }
     tree_learner = isinstance(getattr(estimator, "weak_learner", None), BaseDecisionTree)
@@ -166,6 +175,25 @@ def _executions(learner: Any) -> int:
     return 0 if usage is None else int(usage.circuit_executions)
 
 
+#: Default of the learner parameters deprecated in 0.2 (scikit-learn's convention).
+_DEPRECATED = "deprecated"
+_DEPRECATED_CONSTRAINT = Hidden(StrOptions({_DEPRECATED}))
+
+#: Learner parameters the boosters took in 0.1; configure ``weak_learner`` instead.
+_DEPRECATED_LEARNER_PARAMS = (
+    "n_qubits",
+    "depth",
+    "conv_reps",
+    "share_weights",
+    "feature_map",
+    "ansatz",
+    "optimizer",
+    "max_iter",
+    "estimator",
+    "pass_manager",
+    "precision",
+)
+
 _COMMON_CONSTRAINTS: dict[str, Any] = {
     "n_estimators": [Interval(Integral, 1, None, closed="left")],
     "learning_rate": [Interval(Real, 0.0, None, closed="neither")],
@@ -177,17 +205,17 @@ _COMMON_CONSTRAINTS: dict[str, Any] = {
         StrOptions({"sqrt"}),
     ],
     "weak_learner": [None, HasMethods(["fit", "predict"])],
-    "n_qubits": [Interval(Integral, 2, None, closed="left")],
-    "depth": [None, Interval(Integral, 1, None, closed="left")],
-    "conv_reps": [Interval(Integral, 1, None, closed="left")],
-    "share_weights": ["boolean"],
+    "n_qubits": [_DEPRECATED_CONSTRAINT, Interval(Integral, 2, None, closed="left")],
+    "depth": [_DEPRECATED_CONSTRAINT, None, Interval(Integral, 1, None, closed="left")],
+    "conv_reps": [_DEPRECATED_CONSTRAINT, Interval(Integral, 1, None, closed="left")],
+    "share_weights": [_DEPRECATED_CONSTRAINT, "boolean"],
     "feature_map": "no_validation",
     "ansatz": "no_validation",
     "optimizer": "no_validation",
-    "max_iter": [Interval(Integral, 0, None, closed="left")],
+    "max_iter": [_DEPRECATED_CONSTRAINT, Interval(Integral, 0, None, closed="left")],
     "estimator": "no_validation",
     "pass_manager": "no_validation",
-    "precision": [None, Interval(Real, 0.0, None, closed="left")],
+    "precision": [_DEPRECATED_CONSTRAINT, None, Interval(Real, 0.0, None, closed="left")],
     "line_search": ["boolean"],
     "corrective": ["boolean"],
     "corrective_l2": [Interval(Real, 0.0, None, closed="left")],
@@ -251,17 +279,17 @@ class _BaseQNNBoost(BaseEstimator):
         subsample: float = 1.0,
         max_features: int | float | str | None = None,
         weak_learner: Any = None,
-        n_qubits: int = 4,
-        depth: int | None = None,
-        conv_reps: int = 1,
-        share_weights: bool = True,
-        feature_map: Any = "angle",
-        ansatz: Any = "qcnn",
-        optimizer: Any = "adam",
-        max_iter: int = 50,
-        estimator: Any = None,
-        pass_manager: Any = None,
-        precision: float | None = None,
+        n_qubits: Any = _DEPRECATED,
+        depth: Any = _DEPRECATED,
+        conv_reps: Any = _DEPRECATED,
+        share_weights: Any = _DEPRECATED,
+        feature_map: Any = _DEPRECATED,
+        ansatz: Any = _DEPRECATED,
+        optimizer: Any = _DEPRECATED,
+        max_iter: Any = _DEPRECATED,
+        estimator: Any = _DEPRECATED,
+        pass_manager: Any = _DEPRECATED,
+        precision: Any = _DEPRECATED,
         line_search: bool = True,
         corrective: bool = False,
         corrective_l2: float = 1e-6,
@@ -324,8 +352,21 @@ class _BaseQNNBoost(BaseEstimator):
 
     # ------------------------------------------------------------------ learners
 
+    def _set_deprecated_learner_params(self) -> dict[str, Any]:
+        """Return the deprecated learner parameters that were set, by name."""
+        given = {}
+        for name in _DEPRECATED_LEARNER_PARAMS:
+            value = getattr(self, name)
+            if not (isinstance(value, str) and value == _DEPRECATED):
+                given[name] = value
+        return given
+
     def _make_default_learner(self) -> Any:
-        """Build the default ``qascade.learners.QNNRegressor`` (imported lazily)."""
+        """Build the default ``qascade.learners.QNNRegressor`` (imported lazily).
+
+        Deprecated learner parameters that were set are forwarded, with one ``FutureWarning``;
+        everything else keeps the learner's own default.
+        """
         try:
             module = importlib.import_module("qascade.learners")
             qcnn_regressor = module.QNNRegressor
@@ -335,19 +376,32 @@ class _BaseQNNBoost(BaseEstimator):
                 f"imported ({exc}). Pass any scikit-learn regressor instead, for example "
                 "weak_learner=DecisionTreeRegressor(max_depth=2)."
             ) from exc
-        return qcnn_regressor(
-            n_qubits=self.n_qubits,
-            depth=self.depth,
-            conv_reps=self.conv_reps,
-            share_weights=self.share_weights,
-            feature_map=self.feature_map,
-            ansatz=self.ansatz,
-            optimizer=self.optimizer,
-            max_iter=self.max_iter,
-            estimator=self.estimator,
-            pass_manager=self.pass_manager,
-            precision=self.precision,
-        )
+        given = self._set_deprecated_learner_params()
+        if given:
+            names = ", ".join(given)
+            replacement = ", ".join(f"{name}={value!r}" for name, value in given.items())
+            subject = "parameter" if len(given) == 1 else "parameters"
+            verb = "was" if len(given) == 1 else "were"
+            cls_name = type(self).__name__
+            warnings.warn(
+                f"The {subject} {names} of {cls_name} {verb} deprecated in qascade 0.2 and "
+                "will be removed in 1.0. Configure the learner instead: "
+                f"{cls_name}(weak_learner=QNNRegressor({replacement})).",
+                FutureWarning,
+                stacklevel=4,
+            )
+        return qcnn_regressor(**given)
+
+    def _check_no_deprecated_with_learner(self) -> None:
+        """Raise if a deprecated learner parameter is set next to an explicit learner."""
+        given = self._set_deprecated_learner_params()
+        if given:
+            names = ", ".join(given)
+            raise ValueError(
+                f"{names} (deprecated in qascade 0.2) cannot be combined with weak_learner: "
+                f"{type(self).__name__} would ignore them. Set them on the learner instead, "
+                "for example weak_learner=QNNRegressor(n_qubits=6)."
+            )
 
     def _resolve_max_features(self, learner: Any, n_features: int) -> int:
         """Return the number of features each learner sees (see ``max_features``)."""
@@ -488,7 +542,11 @@ class _BaseQNNBoost(BaseEstimator):
                 "use larger sample weights, more data or a different validation_fraction."
             )
 
-        template = self._make_default_learner() if self.weak_learner is None else self.weak_learner
+        if self.weak_learner is None:
+            template = self._make_default_learner()
+        else:
+            self._check_no_deprecated_with_learner()
+            template = self.weak_learner
         supports_sw = has_fit_parameter(template, "sample_weight")
         if not supports_sw and not np.all(sw_tr == sw_tr[0]):
             raise ValueError(
@@ -827,6 +885,57 @@ class _BaseQNNBoost(BaseEstimator):
         total = importances.sum()
         return importances / total if total > 0 else importances
 
+    def attach(self, estimator: Any = None, pass_manager: Any = None) -> Any:
+        """Attach an execution backend to every fitted circuit learner, e.g. after loading.
+
+        Pickling drops the learners' ``estimator`` and ``pass_manager`` (a backend connection
+        cannot be saved). A model trained with a backend refuses to predict after loading
+        until this method is called; ``attach()`` with no arguments selects the built-in
+        exact simulator. Classical weak learners have no backend and are left alone.
+
+        Parameters
+        ----------
+        estimator : None, qiskit.primitives.BaseEstimatorV2 or ExpectationEngine, default=None
+            The backend, as for the ``estimator`` parameter of
+            :class:`~qascade.learners.QNNRegressor`.
+        pass_manager : object with a ``run(circuit)`` method, optional
+            Transpilation for an Estimator primitive, as for the ``pass_manager`` parameter of
+            :class:`~qascade.learners.QNNRegressor`.
+
+        Returns
+        -------
+        self
+            The booster, for chaining.
+
+        Raises
+        ------
+        sklearn.exceptions.NotFittedError
+            If the booster has not been fitted.
+
+        Examples
+        --------
+        >>> import pickle
+        >>> import numpy as np
+        >>> from qascade.boosting import QNNBoostRegressor
+        >>> from qascade.learners import QNNRegressor
+        >>> X = np.linspace(0, 1, 20).reshape(-1, 1)
+        >>> model = QNNBoostRegressor(
+        ...     weak_learner=QNNRegressor(n_qubits=2, max_iter=3),
+        ...     n_estimators=2,
+        ...     random_state=0,
+        ... ).fit(X, X[:, 0])
+        >>> restored = pickle.loads(pickle.dumps(model)).attach()
+        >>> bool(np.allclose(restored.predict(X), model.predict(X)))
+        True
+        """
+        check_is_fitted(self)
+        for stage in self.estimators_:
+            for learner in stage:
+                attach = getattr(learner, "attach", None)
+                if callable(attach):
+                    attach(estimator=estimator, pass_manager=pass_manager)
+        return self
+
     def save(self, path: Any) -> None:
         """Save the model with :func:`qascade.serialization.save_model`.
 
@@ -868,32 +977,68 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
         ``max(1, int(max_features * n_features))``; ``"sqrt"``: ``max(1, int(sqrt(n_features)))``;
         both capped at ``feature_capacity``.
     weak_learner : regressor or None, default=None
-        Any scikit-learn regressor, cloned for every stage. ``None`` builds a
-        ``qascade.learners.QNNRegressor`` from the parameters ``n_qubits`` ... ``precision``,
-        which are ignored when a learner is given.
-    n_qubits : int, default=4
+        Any scikit-learn regressor, cloned for every stage. ``None`` uses
+        ``qascade.learners.QNNRegressor()`` with its default settings. Configure the learner
+        itself, for example ``weak_learner=QNNRegressor(n_qubits=6, max_iter=50)``; with
+        :class:`~sklearn.model_selection.GridSearchCV` its settings are reached as
+        ``weak_learner__n_qubits`` and so on.
+    n_qubits : int, default="deprecated"
         Qubits of the default QCNN learner.
-    depth : int or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(n_qubits=...)``. Removed in 1.0.
+    depth : int or None, default="deprecated"
         Number of QCNN levels (``None``: pool down to one qubit).
-    conv_reps : int, default=1
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(depth=...)``. Removed in 1.0.
+    conv_reps : int, default="deprecated"
         Convolution layers per QCNN level.
-    share_weights : bool, default=True
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(conv_reps=...)``. Removed in 1.0.
+    share_weights : bool, default="deprecated"
         Share the parameters within each QCNN layer.
-    feature_map : str or callable, default="angle"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(share_weights=...)``. Removed in 1.0.
+    feature_map : str or callable, default="deprecated"
         Feature map of the default learner.
-    ansatz : str or callable, default="qcnn"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(feature_map=...)``. Removed in 1.0.
+    ansatz : str or callable, default="deprecated"
         Ansatz of the default learner.
-    optimizer : str or optimizer, default="adam"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(ansatz=...)``. Removed in 1.0.
+    optimizer : str or optimizer, default="deprecated"
         Optimiser of the default learner.
-    max_iter : int, default=50
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(optimizer=...)``. Removed in 1.0.
+    max_iter : int, default="deprecated"
         Training iterations of the default learner.
-    estimator : BaseEstimatorV2 or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(max_iter=...)``. Removed in 1.0.
+    estimator : BaseEstimatorV2 or None, default="deprecated"
         Qiskit Estimator primitive of the default learner (``None``: the built-in exact
         statevector engine). Never a scikit-learn estimator.
-    pass_manager : PassManager or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(estimator=...)``, or ``attach()`` after loading.
+            Removed in 1.0.
+    pass_manager : PassManager or None, default="deprecated"
         Transpiler pass manager of the default learner.
-    precision : float or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(pass_manager=...)``. Removed in 1.0.
+    precision : float or None, default="deprecated"
         Target precision passed to the Estimator primitive.
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(precision=...)``. Removed in 1.0.
     line_search : bool, default=True
         Choose each stage's step by minimising the loss along the learner's outputs on the
         in-bag rows; ``False`` uses step 1.
@@ -1060,31 +1205,68 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         ``max(1, int(sqrt(n_features)))``; both capped at ``feature_capacity``.
     weak_learner : regressor or None, default=None
         Any scikit-learn *regressor* (it is fitted to pseudo-residuals), cloned for every
-        stage and class. ``None`` builds a ``qascade.learners.QNNRegressor`` from the
-        parameters ``n_qubits`` ... ``precision``, which are ignored when a learner is given.
-    n_qubits : int, default=4
+        stage and class. ``None`` uses ``qascade.learners.QNNRegressor()`` with its default
+        settings. Configure the learner itself, for example
+        ``weak_learner=QNNRegressor(n_qubits=6, max_iter=50)``; with
+        :class:`~sklearn.model_selection.GridSearchCV` its settings are reached as
+        ``weak_learner__n_qubits`` and so on.
+    n_qubits : int, default="deprecated"
         Qubits of the default QCNN learner.
-    depth : int or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(n_qubits=...)``. Removed in 1.0.
+    depth : int or None, default="deprecated"
         Number of QCNN levels (``None``: pool down to one qubit).
-    conv_reps : int, default=1
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(depth=...)``. Removed in 1.0.
+    conv_reps : int, default="deprecated"
         Convolution layers per QCNN level.
-    share_weights : bool, default=True
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(conv_reps=...)``. Removed in 1.0.
+    share_weights : bool, default="deprecated"
         Share the parameters within each QCNN layer.
-    feature_map : str or callable, default="angle"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(share_weights=...)``. Removed in 1.0.
+    feature_map : str or callable, default="deprecated"
         Feature map of the default learner.
-    ansatz : str or callable, default="qcnn"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(feature_map=...)``. Removed in 1.0.
+    ansatz : str or callable, default="deprecated"
         Ansatz of the default learner.
-    optimizer : str or optimizer, default="adam"
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(ansatz=...)``. Removed in 1.0.
+    optimizer : str or optimizer, default="deprecated"
         Optimiser of the default learner.
-    max_iter : int, default=50
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(optimizer=...)``. Removed in 1.0.
+    max_iter : int, default="deprecated"
         Training iterations of the default learner.
-    estimator : BaseEstimatorV2 or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(max_iter=...)``. Removed in 1.0.
+    estimator : BaseEstimatorV2 or None, default="deprecated"
         Qiskit Estimator primitive of the default learner (``None``: the built-in exact
         statevector engine). Never a scikit-learn estimator.
-    pass_manager : PassManager or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(estimator=...)``, or ``attach()`` after loading.
+            Removed in 1.0.
+    pass_manager : PassManager or None, default="deprecated"
         Transpiler pass manager of the default learner.
-    precision : float or None, default=None
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(pass_manager=...)``. Removed in 1.0.
+    precision : float or None, default="deprecated"
         Target precision passed to the Estimator primitive.
+
+        .. deprecated:: 0.2
+            Use ``weak_learner=QNNRegressor(precision=...)``. Removed in 1.0.
     line_search : bool, default=True
         Choose each stage's steps by minimising the loss along the learners' outputs on the
         in-bag rows (one coordinate sweep over the classes for the multinomial loss);
@@ -1197,17 +1379,17 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         subsample: float = 1.0,
         max_features: int | float | str | None = None,
         weak_learner: Any = None,
-        n_qubits: int = 4,
-        depth: int | None = None,
-        conv_reps: int = 1,
-        share_weights: bool = True,
-        feature_map: Any = "angle",
-        ansatz: Any = "qcnn",
-        optimizer: Any = "adam",
-        max_iter: int = 50,
-        estimator: Any = None,
-        pass_manager: Any = None,
-        precision: float | None = None,
+        n_qubits: Any = _DEPRECATED,
+        depth: Any = _DEPRECATED,
+        conv_reps: Any = _DEPRECATED,
+        share_weights: Any = _DEPRECATED,
+        feature_map: Any = _DEPRECATED,
+        ansatz: Any = _DEPRECATED,
+        optimizer: Any = _DEPRECATED,
+        max_iter: Any = _DEPRECATED,
+        estimator: Any = _DEPRECATED,
+        pass_manager: Any = _DEPRECATED,
+        precision: Any = _DEPRECATED,
         line_search: bool = True,
         corrective: bool = False,
         corrective_l2: float = 1e-6,

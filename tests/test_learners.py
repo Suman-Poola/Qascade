@@ -281,8 +281,8 @@ def test_optimizer_instance_keeps_its_settings() -> None:
 
 def test_learning_rate_applies_to_adam() -> None:
     X, y = data_1d(15)
-    slow = QNNRegressor(n_qubits=2, max_iter=3, learning_rate=1e-6, random_state=0).fit(X, y)
-    fast = QNNRegressor(n_qubits=2, max_iter=3, learning_rate=0.3, random_state=0).fit(X, y)
+    slow = QNNRegressor(n_qubits=2, max_iter=3, learning_rate_init=1e-6, random_state=0).fit(X, y)
+    fast = QNNRegressor(n_qubits=2, max_iter=3, learning_rate_init=0.3, random_state=0).fit(X, y)
     assert np.max(np.abs(slow.weights_ - fast.weights_)) > 1e-3
     initial = QNNRegressor(n_qubits=2, max_iter=0, random_state=0).fit(X, y).weights_
     np.testing.assert_allclose(slow.weights_, initial, atol=1e-4)
@@ -634,7 +634,7 @@ def test_unknown_optimizer_name() -> None:
         ({"max_iter": -1}, "max_iter"),
         ({"batch_size": 0}, "batch_size"),
         ({"input_scaling": "standard"}, "input_scaling"),
-        ({"learning_rate": 0.0}, "learning_rate"),
+        ({"learning_rate_init": 0.0}, "learning_rate_init"),
         ({"optimizer": 3}, "optimizer"),
         ({"feature_map": 3}, "feature_map"),
         ({"conv_reps": 0}, "conv_reps"),
@@ -708,7 +708,9 @@ def test_boosted_classifier_on_moons() -> None:
     from qascade.boosting import QNNBoostClassifier
 
     X, y = make_moons(100, noise=0.1, random_state=0)
-    model = QNNBoostClassifier(n_estimators=5, max_iter=20, random_state=0).fit(X, y)
+    model = QNNBoostClassifier(
+        weak_learner=QNNRegressor(max_iter=20), n_estimators=5, random_state=0
+    ).fit(X, y)
     assert model.score(X, y) > 0.75
     proba = model.predict_proba(X)
     np.testing.assert_allclose(proba.sum(axis=1), 1.0)

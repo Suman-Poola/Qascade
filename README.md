@@ -51,27 +51,23 @@ print(model.score(X, y))
 ```
 
 By default the weak learners are 4-qubit QCNNs simulated exactly with a built-in NumPy
-statevector simulator.
+statevector simulator. The booster itself takes only boosting parameters; circuit, optimiser
+and backend settings belong to the learner, as in `weak_learner=QNNRegressor(n_qubits=6)`.
 
 ## Using a Qiskit backend
 
-Pass any Qiskit Estimator V2 as `estimator`. This example uses the reference
-`StatevectorEstimator`; an Aer estimator, a fake-backend estimator or an IBM Runtime estimator
-is used the same way.
+Configure the weak learner with `weak_learner=QNNRegressor(...)` and pass any Qiskit Estimator
+V2 as its `estimator`. This example uses the reference `StatevectorEstimator`; an Aer
+estimator, a fake-backend estimator or an IBM Runtime estimator is used the same way.
 
 ```python
 from qiskit.primitives import StatevectorEstimator
-from qascade import QNNBoostRegressor
+from qascade import QNNBoostRegressor, QNNRegressor
 from sklearn.datasets import make_regression
 
 X, y = make_regression(30, n_features=2, noise=0.1, random_state=0)
-model = QNNBoostRegressor(
-    n_estimators=2,
-    n_qubits=2,
-    max_iter=3,
-    estimator=StatevectorEstimator(),
-    random_state=0,
-).fit(X, y)
+learner = QNNRegressor(n_qubits=2, max_iter=3, estimator=StatevectorEstimator())
+model = QNNBoostRegressor(weak_learner=learner, n_estimators=2, random_state=0).fit(X, y)
 print(model.n_circuit_executions_)
 ```
 

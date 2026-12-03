@@ -44,6 +44,7 @@ of those runs circuits.
 from __future__ import annotations
 
 import copy
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from numbers import Integral, Real
 from typing import Any, ClassVar, TypeVar, cast
@@ -54,7 +55,7 @@ from qiskit.circuit import Parameter, QuantumCircuit
 from qiskit.primitives import BaseEstimatorV2
 from qiskit.quantum_info import SparsePauliOp
 from sklearn.base import BaseEstimator, RegressorMixin, _fit_context, clone
-from sklearn.utils._param_validation import Interval, StrOptions
+from sklearn.utils._param_validation import Hidden, Interval, StrOptions
 from sklearn.utils.validation import (
     _check_sample_weight,
     check_is_fitted,
@@ -90,7 +91,11 @@ _TRAINING_CONSTRAINTS: dict[str, Any] = {
     "input_scaling": [None, StrOptions({"minmax"})],
     "optimizer": [str, BaseOptimizer],
     "max_iter": [Interval(Integral, 0, None, closed="left")],
-    "learning_rate": [Interval(Real, 0.0, None, closed="neither")],
+    "learning_rate_init": [None, Interval(Real, 0.0, None, closed="neither")],
+    "learning_rate": [
+        Hidden(StrOptions({"deprecated"})),
+        Interval(Real, 0.0, None, closed="neither"),
+    ],
     "batch_size": [None, Interval(Integral, 1, None, closed="left")],
     "initial_weights": [None, "array-like"],
     "estimator": "no_validation",
@@ -248,7 +253,8 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     input_scaling: str | None
     optimizer: str | BaseOptimizer
     max_iter: int
-    learning_rate: float
+    learning_rate_init: float | None
+    learning_rate: Any
     batch_size: int | None
     initial_weights: ArrayLike | None
     random_state: Any
@@ -314,6 +320,16 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             state["_backend_detached"] = True
         return state
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Models saved by 0.1.0rc1 store ``learning_rate`` (default 0.1) and no
+        # ``learning_rate_init``; migrate them so ``get_params`` and ``clone`` work.
+        if "learning_rate_init" not in state:
+            state = dict(state)
+            old = state.get("learning_rate", 0.1)
+            state["learning_rate_init"] = None if old == 0.1 else old
+            state["learning_rate"] = "deprecated"
+        super().__setstate__(state)
+
     def attach(self, estimator: Any = None, pass_manager: Any = None) -> Any:
         """Attach an execution backend, for example after loading a pickled model.
 
@@ -352,15 +368,49 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
 
     # ------------------------------------------------------------------ helpers
 
+    def _resolve_learning_rate_init(self) -> float | None:
+        """Return ``learning_rate_init``, taking the deprecated ``learning_rate`` alias."""
+        old = self.learning_rate
+        if isinstance(old, str) and old == "deprecated":
+            return self.learning_rate_init
+        if self.learning_rate_init is not None:
+            raise ValueError(
+                f"learning_rate and learning_rate_init are both set on {type(self).__name__}; "
+                "learning_rate is the deprecated name of learning_rate_init, so set only "
+                "learning_rate_init."
+            )
+        warnings.warn(
+            f"The parameter learning_rate of {type(self).__name__} was deprecated in qascade "
+            "0.2 and will be removed in 1.0. Use learning_rate_init instead, for example "
+            f"{type(self).__name__}(learning_rate_init={old!r}).",
+            FutureWarning,
+            stacklevel=5,
+        )
+        return float(old)
+
     def _make_optimizer(self) -> BaseOptimizer | None:
         """Return the optimiser to use, or None when ``max_iter == 0`` (no weight training)."""
+        learning_rate_init = self._resolve_learning_rate_init()
         if self.max_iter == 0:
             return None
+        is_adam = not isinstance(self.optimizer, BaseOptimizer) and (
+            self.optimizer.strip().lower() == "adam"
+        )
+        if learning_rate_init is not None and not is_adam:
+            warnings.warn(
+                f"learning_rate_init={learning_rate_init!r} is ignored because optimizer="
+                f"{self.optimizer!r} is not 'adam'; it only sets the step size of Adam. Set "
+                "the step size on the optimiser instead, for example SPSA(learning_rate=...).",
+                UserWarning,
+                stacklevel=4,
+            )
         if isinstance(self.optimizer, BaseOptimizer):
             return get_optimizer(self.optimizer)
-        key = self.optimizer.strip().lower()
-        learning_rate = self.learning_rate if key == "adam" else None
-        return get_optimizer(self.optimizer, max_iter=self.max_iter, learning_rate=learning_rate)
+        return get_optimizer(
+            self.optimizer,
+            max_iter=self.max_iter,
+            learning_rate=learning_rate_init if is_adam else None,
+        )
 
     def _initial_weights(self, n_weights: int, rng: np.random.RandomState) -> FloatArray:
         if self.initial_weights is None:
@@ -572,15 +622,17 @@ class CircuitRegressor(_BaseCircuitRegressor):
     optimizer : str or BaseOptimizer, default="adam"
         ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
         :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
-        and used with its own settings (``max_iter`` and ``learning_rate`` then only matter
-        through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
+        and used with its own settings (``max_iter`` and ``learning_rate_init`` then only
+        matter through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
         differentiate; otherwise use ``"spsa"``.
     max_iter : int, default=50
         Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
         readout is fitted, at the initial weights.
-    learning_rate : float, default=0.1
-        Step size of ``"adam"``. Ignored by the other named optimisers (SPSA calibrates its
-        gain; pass ``SPSA(learning_rate=...)`` to fix it).
+    learning_rate_init : float or None, default=None
+        Initial step size of Adam. ``None`` keeps the optimiser's own default (0.1). Only used
+        when ``optimizer='adam'``; with another named optimiser or an optimiser instance a
+        value other than ``None`` is ignored and a ``UserWarning`` says so (SPSA calibrates
+        its gain; pass ``SPSA(learning_rate=...)`` to fix it).
     batch_size : int or None, default=None
         Rows per mini-batch, redrawn uniformly without replacement once per optimiser
         iteration; ``None`` uses every row. Intended for Adam and SPSA.
@@ -599,6 +651,11 @@ class CircuitRegressor(_BaseCircuitRegressor):
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
+    learning_rate : float, default="deprecated"
+        Old name of ``learning_rate_init``.
+
+        .. deprecated:: 0.2
+            Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes
     ----------
@@ -650,13 +707,14 @@ class CircuitRegressor(_BaseCircuitRegressor):
         input_scaling: str | None = "minmax",
         optimizer: str | BaseOptimizer = "adam",
         max_iter: int = 50,
-        learning_rate: float = 0.1,
+        learning_rate_init: float | None = None,
         batch_size: int | None = None,
         initial_weights: ArrayLike | None = None,
         estimator: Any = None,
         pass_manager: Any = None,
         precision: float | None = None,
         random_state: Any = None,
+        learning_rate: Any = "deprecated",
     ) -> None:
         self.circuit = circuit
         self.feature_parameters = feature_parameters
@@ -665,13 +723,14 @@ class CircuitRegressor(_BaseCircuitRegressor):
         self.input_scaling = input_scaling
         self.optimizer = optimizer
         self.max_iter = max_iter
-        self.learning_rate = learning_rate
+        self.learning_rate_init = learning_rate_init
         self.batch_size = batch_size
         self.initial_weights = initial_weights
         self.estimator = estimator
         self.pass_manager = pass_manager
         self.precision = precision
         self.random_state = random_state
+        self.learning_rate = learning_rate
 
     @property
     def feature_capacity(self) -> int | None:
@@ -743,15 +802,17 @@ class QNNRegressor(_BaseCircuitRegressor):
     optimizer : str or BaseOptimizer, default="adam"
         ``"adam"``, ``"spsa"``, ``"cobyla"`` or ``"lbfgs"`` (see
         :func:`qascade.optimizers.get_optimizer`), or an optimiser instance, which is cloned
-        and used with its own settings (``max_iter`` and ``learning_rate`` then only matter
-        through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
+        and used with its own settings (``max_iter`` and ``learning_rate_init`` then only
+        matter through ``max_iter=0``). Gradient-based optimisers need a circuit the engine can
         differentiate; otherwise use ``"spsa"``.
     max_iter : int, default=50
         Optimiser iterations for a named optimiser. ``0`` skips weight training: only the
         readout is fitted, at the initial weights.
-    learning_rate : float, default=0.1
-        Step size of ``"adam"``. Ignored by the other named optimisers (SPSA calibrates its
-        gain; pass ``SPSA(learning_rate=...)`` to fix it).
+    learning_rate_init : float or None, default=None
+        Initial step size of Adam. ``None`` keeps the optimiser's own default (0.1). Only used
+        when ``optimizer='adam'``; with another named optimiser or an optimiser instance a
+        value other than ``None`` is ignored and a ``UserWarning`` says so (SPSA calibrates
+        its gain; pass ``SPSA(learning_rate=...)`` to fix it).
     batch_size : int or None, default=None
         Rows per mini-batch, redrawn uniformly without replacement once per optimiser
         iteration; ``None`` uses every row. Intended for Adam and SPSA.
@@ -770,6 +831,11 @@ class QNNRegressor(_BaseCircuitRegressor):
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
+    learning_rate : float, default="deprecated"
+        Old name of ``learning_rate_init``.
+
+        .. deprecated:: 0.2
+            Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes
     ----------
@@ -823,13 +889,14 @@ class QNNRegressor(_BaseCircuitRegressor):
         input_scaling: str | None = "minmax",
         optimizer: str | BaseOptimizer = "adam",
         max_iter: int = 50,
-        learning_rate: float = 0.1,
+        learning_rate_init: float | None = None,
         batch_size: int | None = None,
         initial_weights: ArrayLike | None = None,
         estimator: Any = None,
         pass_manager: Any = None,
         precision: float | None = None,
         random_state: Any = None,
+        learning_rate: Any = "deprecated",
     ) -> None:
         self.n_qubits = n_qubits
         self.depth = depth
@@ -841,13 +908,14 @@ class QNNRegressor(_BaseCircuitRegressor):
         self.input_scaling = input_scaling
         self.optimizer = optimizer
         self.max_iter = max_iter
-        self.learning_rate = learning_rate
+        self.learning_rate_init = learning_rate_init
         self.batch_size = batch_size
         self.initial_weights = initial_weights
         self.estimator = estimator
         self.pass_manager = pass_manager
         self.precision = precision
         self.random_state = random_state
+        self.learning_rate = learning_rate
 
     @property
     def feature_capacity(self) -> int | None:
