@@ -116,8 +116,13 @@ _TRAINING_CONSTRAINTS: dict[str, Any] = {
     "estimator": "no_validation",
     "pass_manager": "no_validation",
     "precision": [None, Interval(Real, 0.0, None, closed="left")],
+    "max_circuit_executions": [None, Interval(Integral, 0, None, closed="left")],
     "random_state": ["random_state"],
 }
+
+
+class _BudgetExhaustedError(Exception):
+    """Raised inside the objective when the next evaluation would exceed the budget (private)."""
 
 
 def _fit_context_typed(func: _F) -> _F:
@@ -297,6 +302,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     readout_: tuple[float, float]
     n_iter_: int
     loss_curve_: list[float]
+    budget_exhausted_: bool
     usage_: ResourceUsage
     n_features_in_: int
     _input_offset: FloatArray
@@ -314,6 +320,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     estimator: BaseEstimatorV2 | ExpectationEngine | None
     pass_manager: PassManagerLike | None
     precision: float | None
+    max_circuit_executions: int | None
     input_scaling: str | None
     clip_inputs: bool
     optimizer: str | BaseOptimizer
@@ -394,6 +401,12 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         if "reuploading" not in state and "reuploading" in self._get_param_names():
             state = dict(state)  # saved before data re-uploading existed
             state["reuploading"] = 1
+        if "max_circuit_executions" not in state:  # saved before the budget existed
+            state = dict(state)
+            state["max_circuit_executions"] = None
+        if "budget_exhausted_" not in state and "weights_" in state:
+            state = dict(state)
+            state["budget_exhausted_"] = False
         if "learning_rate_init" not in state:
             state = dict(state)
             old = state.get("learning_rate", 0.1)
@@ -635,27 +648,75 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         generator = np.random.default_rng(int(rng.randint(_MAX_SEED)))
         objective = _WeightedMSE(compiled, angles, target, sw_fit, self.batch_size, generator)
 
+        budget = self.max_circuit_executions
+        start_executions = compiled.usage.circuit_executions
+        readout_cost = compiled.execution_cost(angles.shape[0])
+        if budget is not None and budget < readout_cost:
+            raise ValueError(
+                f"max_circuit_executions={budget} cannot pay for the closed-form readout, which "
+                f"needs {readout_cost} circuit executions (one per training row). Raise the "
+                "budget or use fewer training rows."
+            )
+        self.budget_exhausted_ = False
+
         if optimizer is None:
             self.weights_ = w0
             self.n_iter_ = 0
             self.loss_curve_ = []
         else:
-
-            def next_batch(iteration: int, x: FloatArray, value: float) -> None:
-                objective.resample()
-
-            result = optimizer.minimize(
-                objective.value,
-                w0,
-                value_and_gradient=(
-                    objective.value_and_gradient if optimizer.accepts_gradient else None
-                ),
-                rng=generator,
-                callback=next_batch if objective.batch_size is not None else None,
+            value_fn: Callable[[FloatArray], float] = objective.value
+            gradient_fn: Callable[[FloatArray], tuple[float, FloatArray]] | None = (
+                objective.value_and_gradient if optimizer.accepts_gradient else None
             )
-            self.weights_ = np.asarray(result.x, dtype=np.float64)
-            self.n_iter_ = int(result.n_iter)
-            self.loss_curve_ = [float(v) for v in result.history]
+            completed_x: FloatArray = w0
+            completed_values: list[float] = []
+
+            if budget is not None:
+                allowed = budget - readout_cost
+
+                def check(gradient: bool) -> None:
+                    cost = compiled.execution_cost(
+                        objective.rows.size, gradient=gradient, wrt=objective.wrt
+                    )
+                    if compiled.usage.circuit_executions - start_executions + cost > allowed:
+                        raise _BudgetExhaustedError
+
+                def budgeted_value(weights: FloatArray) -> float:
+                    check(False)
+                    return objective.value(weights)
+
+                def budgeted_gradient(weights: FloatArray) -> tuple[float, FloatArray]:
+                    check(True)
+                    return objective.value_and_gradient(weights)
+
+                value_fn = budgeted_value
+                gradient_fn = budgeted_gradient if gradient_fn is not None else None
+
+            def on_iteration(iteration: int, x: FloatArray, value: float) -> None:
+                nonlocal completed_x
+                completed_x = x
+                completed_values.append(float(value))
+                if objective.batch_size is not None:
+                    objective.resample()
+
+            use_callback = objective.batch_size is not None or budget is not None
+            try:
+                result = optimizer.minimize(
+                    value_fn,
+                    w0,
+                    value_and_gradient=gradient_fn,
+                    rng=generator,
+                    callback=on_iteration if use_callback else None,
+                )
+            except _BudgetExhaustedError:
+                self.budget_exhausted_ = True
+                self.weights_ = np.asarray(completed_x, dtype=np.float64)
+                self.n_iter_ = len(completed_values)
+                self.loss_curve_ = completed_values
+            else:
+                self.weights_ = np.asarray(result.x, dtype=np.float64)
+                self.n_iter_ = int(result.n_iter)
+                self.loss_curve_ = [float(v) for v in result.history]
 
         # Closed-form weighted least-squares readout a * <O> + b.
         self.usage_ = compiled.usage.copy()
@@ -759,6 +820,16 @@ class CircuitRegressor(_BaseCircuitRegressor):
         reference when cloned; never pickled.
     precision : float, optional
         Run-level ``precision`` passed to an Estimator primitive.
+    max_circuit_executions : int or None, default=None
+        Hard cap on the circuit executions spent by one ``fit`` call, readout included
+        (``usage_.circuit_executions`` never exceeds it). The closed-form readout needs one
+        execution per training row, so that cost is reserved first (a smaller budget raises
+        ``ValueError``); the optimiser may use the rest. Before every evaluation of the loss
+        the learner checks that its cost still fits and otherwise stops the optimisation; the
+        weights are then those of the last completed iteration (the initial weights if none
+        completed), ``n_iter_`` and ``loss_curve_`` cover completed iterations only, and
+        ``budget_exhausted_`` is True. ``None`` means no cap. The boosters set this
+        automatically; later ``predict`` calls are not counted.
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
@@ -776,6 +847,8 @@ class CircuitRegressor(_BaseCircuitRegressor):
         Slope ``a`` and intercept ``b`` of the affine readout.
     n_iter_ : int
         Optimiser iterations performed.
+    budget_exhausted_ : bool
+        Whether ``max_circuit_executions`` stopped the optimisation before it finished.
     loss_curve_ : list of float
         Training loss (standardised target, current mini-batch) per iteration.
     usage_ : ResourceUsage
@@ -825,6 +898,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
         estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
         pass_manager: PassManagerLike | None = None,
         precision: float | None = None,
+        max_circuit_executions: int | None = None,
         random_state: int | np.random.RandomState | None = None,
         learning_rate: float | str = "deprecated",
     ) -> None:
@@ -842,6 +916,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
         self.estimator = estimator
         self.pass_manager = pass_manager
         self.precision = precision
+        self.max_circuit_executions = max_circuit_executions
         self.random_state = random_state
         self.learning_rate = learning_rate
 
@@ -969,6 +1044,16 @@ class QNNRegressor(_BaseCircuitRegressor):
         reference when cloned; never pickled.
     precision : float, optional
         Run-level ``precision`` passed to an Estimator primitive.
+    max_circuit_executions : int or None, default=None
+        Hard cap on the circuit executions spent by one ``fit`` call, readout included
+        (``usage_.circuit_executions`` never exceeds it). The closed-form readout needs one
+        execution per training row, so that cost is reserved first (a smaller budget raises
+        ``ValueError``); the optimiser may use the rest. Before every evaluation of the loss
+        the learner checks that its cost still fits and otherwise stops the optimisation; the
+        weights are then those of the last completed iteration (the initial weights if none
+        completed), ``n_iter_`` and ``loss_curve_`` cover completed iterations only, and
+        ``budget_exhausted_`` is True. ``None`` means no cap. The boosters set this
+        automatically; later ``predict`` calls are not counted.
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
@@ -986,6 +1071,8 @@ class QNNRegressor(_BaseCircuitRegressor):
         Slope ``a`` and intercept ``b`` of the affine readout.
     n_iter_ : int
         Optimiser iterations performed.
+    budget_exhausted_ : bool
+        Whether ``max_circuit_executions`` stopped the optimisation before it finished.
     loss_curve_ : list of float
         Training loss (standardised target, current mini-batch) per iteration.
     usage_ : ResourceUsage
@@ -1039,6 +1126,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         estimator: BaseEstimatorV2 | ExpectationEngine | None = None,
         pass_manager: PassManagerLike | None = None,
         precision: float | None = None,
+        max_circuit_executions: int | None = None,
         random_state: int | np.random.RandomState | None = None,
         learning_rate: float | str = "deprecated",
     ) -> None:
@@ -1060,6 +1148,7 @@ class QNNRegressor(_BaseCircuitRegressor):
         self.estimator = estimator
         self.pass_manager = pass_manager
         self.precision = precision
+        self.max_circuit_executions = max_circuit_executions
         self.random_state = random_state
         self.learning_rate = learning_rate
 

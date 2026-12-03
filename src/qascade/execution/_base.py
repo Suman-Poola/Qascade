@@ -162,6 +162,39 @@ class CompiledCircuit(ABC):
         """
         return self._expectation_with_usage(values)[0]
 
+    def execution_cost(
+        self, n_rows: int, *, gradient: bool = False, wrt: Sequence[int] | None = None
+    ) -> int:
+        """Circuit executions a call on ``n_rows`` rows would add to ``usage``, without running it.
+
+        The count is deterministic and identical for every engine: ``n_rows`` for
+        :meth:`expectation`, and ``n_rows * (1 + 2 * G)`` for :meth:`value_and_gradient` and
+        :meth:`value_and_weighted_gradient`, where ``G`` is the number of gate occurrences
+        depending on a parameter in ``wrt`` (all parameters when ``wrt`` is ``None``).
+
+        Parameters
+        ----------
+        n_rows : int
+            Number of parameter sets in the call.
+        gradient : bool, default=False
+            Whether the call is a (weighted) gradient call.
+        wrt : sequence of int, optional
+            The differentiated columns; ignored unless ``gradient``.
+
+        Returns
+        -------
+        int
+            The increment of ``usage.circuit_executions`` that the call would produce.
+        """
+        n = int(n_rows)
+        if n <= 0:
+            return 0
+        if not gradient:
+            return n
+        columns = range(self.num_parameters) if wrt is None else self._check_wrt(wrt)
+        shifted = int(self._shift_counts[list(columns)].sum()) if len(columns) else 0
+        return n * (1 + 2 * shifted)
+
     def _expectation_with_usage(
         self, values: ArrayLike
     ) -> tuple[NDArray[np.float64], ResourceUsage]:
@@ -285,11 +318,10 @@ class CompiledCircuit(ABC):
             value, gradient = self._value_and_weighted_gradient(x, columns, row_weights)
         value = np.asarray(value, dtype=np.float64)
         gradient = np.asarray(gradient, dtype=np.float64)
-        shifted = int(self._shift_counts[list(columns)].sum()) if columns else 0
         used = ResourceUsage(
             expectation_evaluations=n,
             gradient_evaluations=n,
-            circuit_executions=n * (1 + 2 * shifted),
+            circuit_executions=self.execution_cost(n, gradient=True, wrt=columns),
         )
         with _USAGE_LOCK:
             self.usage += used

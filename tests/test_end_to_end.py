@@ -207,11 +207,13 @@ def test_max_circuit_executions_stops_boosting_early():
     X, y = _regression_data()
     full = _builtin_booster(4).fit(X, y)
     assert full.n_estimators_ == 4
-    # A budget of 1 is spent by the first stage, so no second stage starts.
-    capped = _builtin_booster(4, max_circuit_executions=1).fit(X, y)
-    assert capped.n_estimators_ == 1
-    assert 0 < capped.n_circuit_executions_ < full.n_circuit_executions_
     one_stage = _builtin_booster(1).fit(X, y)
+    # The budget pays for the first stage but not for a second: it is a hard cap.
+    budget = one_stage.n_circuit_executions_ + 1
+    capped = _builtin_booster(4, max_circuit_executions=budget).fit(X, y)
+    assert capped.n_estimators_ == 1
+    assert 0 < capped.n_circuit_executions_ <= budget
+    assert capped.n_circuit_executions_ < full.n_circuit_executions_
     assert capped.n_circuit_executions_ == one_stage.n_circuit_executions_
     np.testing.assert_allclose(capped.predict(X), one_stage.predict(X), rtol=0, atol=1e-12)
 

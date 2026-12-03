@@ -782,6 +782,10 @@ class _BaseQNNBoost(BaseEstimator):
                 best_val = min(best_val, v)
         start = time.perf_counter()
         running_usage = _sum_usage(estimators)
+        # Learners that take a ``max_circuit_executions`` parameter (Qascade's own) get a share of
+        # the remaining budget for each stage, so the budget is a hard cap; others are only
+        # checked between stages.
+        budgeted = "max_circuit_executions" in template.get_params(deep=False)
         self._emit(f"{type(self).__name__}: fitting stages {n_old + 1}..{self.n_estimators}")
 
         def commit(n_keep: int, final_weights: list[FloatArray]) -> None:
@@ -839,16 +843,42 @@ class _BaseQNNBoost(BaseEstimator):
             # circuit executions for nothing.
             fit_rows = rows[sw_tr[rows] > 0]
 
+            learner_budget: int | None = None
+            if self.max_circuit_executions is not None and budgeted:
+                # Each of the K learners may spend ``remaining // K`` executions in total: its
+                # fit (readout included, enforced by the learner) plus the predictions the
+                # booster runs on it below, one execution per training row and per validation
+                # row. The prediction cost is reserved; the rest is the learner's budget.
+                prediction_cost = n_tr + n_va
+                share = (self.max_circuit_executions - spent) // k_out
+                minimum = int(fit_rows.size) + prediction_cost
+                if share < minimum:
+                    self._emit(
+                        f"Stopping before stage {m + 1}: the remaining budget "
+                        f"{self.max_circuit_executions - spent} of "
+                        f"{self.max_circuit_executions} circuit executions cannot pay for one "
+                        f"stage ({k_out} learner(s) needing {minimum} each: readout on "
+                        f"{fit_rows.size} rows plus {prediction_cost} prediction rows)."
+                    )
+                    break
+                learner_budget = share - prediction_cost
+                own = template.get_params(deep=False)["max_circuit_executions"]
+                if own is not None:
+                    learner_budget = min(learner_budget, int(own))
+
             def fit_one(
                 k: int,
                 rows: IntArray = fit_rows,
                 feats: list[IntArray] = feats,
                 seeds: list[int] = seeds,
                 neg_grad: FloatArray = neg_grad,
+                learner_budget: int | None = learner_budget,
             ) -> tuple[Any, FloatArray, FloatArray]:
                 learner = clone(template)
                 if has_rs:
                     learner.set_params(random_state=seeds[k])
+                if learner_budget is not None:
+                    learner.set_params(max_circuit_executions=learner_budget)
                 fit_params = {"sample_weight": sw_tr[rows]} if pass_sw else {}
                 learner.fit(X_tr[np.ix_(rows, feats[k])], neg_grad[rows, k], **fit_params)
                 h_tr = _validated_prediction(learner, X_tr[:, feats[k]])
@@ -1244,9 +1274,17 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
     tol : float, default=1e-4
         Minimum validation-loss improvement for early stopping.
     max_circuit_executions : int or None, default=None
-        Do not start a new stage once the circuit executions spent inside ``fit`` calls
-        (``n_circuit_executions_``) reach this budget; learners without ``usage_`` count as
-        zero. Calls to ``predict`` outside ``fit`` never count against it.
+        Budget for the circuit executions spent inside ``fit`` calls (``n_circuit_executions_``,
+        summed over warm-start continuations); calls to ``predict`` outside ``fit`` never count.
+        With Qascade learners (those with a ``max_circuit_executions`` parameter) it is a hard
+        cap: ``n_circuit_executions_`` never exceeds it. Before each stage the remaining budget
+        is split evenly between the stage's learners; each learner keeps back the cost of the
+        predictions the booster runs on the training rows (and the validation rows with early
+        stopping) and gets the rest as its own budget, so it stops inside its optimisation when
+        that is used up (a smaller ``max_circuit_executions`` on the weak learner wins). If the
+        remaining budget cannot pay for a minimal stage (readout and predictions), the stage is
+        not started. Other weak learners are only checked between stages, so the last stage can
+        overshoot; learners without ``usage_`` count as zero.
     warm_start : bool, default=False
         Keep the fitted stages and add new ones on the next ``fit``.
     n_jobs : int or None, default=None
@@ -1490,9 +1528,17 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     tol : float, default=1e-4
         Minimum validation-loss improvement for early stopping.
     max_circuit_executions : int or None, default=None
-        Do not start a new stage once the circuit executions spent inside ``fit`` calls
-        (``n_circuit_executions_``) reach this budget; learners without ``usage_`` count as
-        zero. Calls to ``predict`` outside ``fit`` never count against it.
+        Budget for the circuit executions spent inside ``fit`` calls (``n_circuit_executions_``,
+        summed over warm-start continuations); calls to ``predict`` outside ``fit`` never count.
+        With Qascade learners (those with a ``max_circuit_executions`` parameter) it is a hard
+        cap: ``n_circuit_executions_`` never exceeds it. Before each stage the remaining budget
+        is split evenly between the stage's learners; each learner keeps back the cost of the
+        predictions the booster runs on the training rows (and the validation rows with early
+        stopping) and gets the rest as its own budget, so it stops inside its optimisation when
+        that is used up (a smaller ``max_circuit_executions`` on the weak learner wins). If the
+        remaining budget cannot pay for a minimal stage (readout and predictions), the stage is
+        not started. Other weak learners are only checked between stages, so the last stage can
+        overshoot; learners without ``usage_`` count as zero.
     warm_start : bool, default=False
         Keep the fitted stages and add new ones on the next ``fit``.
     n_jobs : int or None, default=None

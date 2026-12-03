@@ -302,11 +302,20 @@ After fitting, `model.n_circuit_executions_` holds the total and `model.usage_` 
 `ResourceUsage` with the breakdown. Predicting also runs circuits on hardware, and a learner's
 `usage_` keeps counting during `predict`.
 
-Set `max_circuit_executions` to stop boosting before a stage starts once the executions spent
-inside `fit` reach the budget. `n_circuit_executions_` is that figure: learner training plus the
+Set `max_circuit_executions` to cap the executions spent inside `fit`.
+`n_circuit_executions_` is that figure: learner training plus the
 predictions the booster makes while fitting, accumulated across `warm_start` fits. Your own
 `predict` calls between fits do not count against the budget, although they raise the learners'
 counters (and so `usage_` after the next fit). A budget of zero gives a zero-stage model that predicts the baseline.
+
+With Qascade learners the cap is hard: `n_circuit_executions_` never exceeds the budget. Before each
+stage the remaining budget is split evenly between the stage's learners; each keeps back the cost of
+the predictions the booster runs on it (training rows, plus validation rows with early stopping) and
+gets the rest as its own `max_circuit_executions`, so a learner stops inside its optimisation, keeping
+the weights of its last completed iteration (`budget_exhausted_` is then true). A stage that cannot
+even pay for its readout is not started. A weak learner with a smaller budget of its own keeps it.
+Third-party weak learners without a `max_circuit_executions` parameter are only checked between
+stages, so the last stage can overshoot.
 
 ```python
 from qascade import QNNBoostClassifier, QNNRegressor
@@ -499,8 +508,8 @@ Practical notes:
 - `precision` maps to shots. The Estimator takes it as a run-level argument, and IBM Runtime
   uses `ceil(1 / precision**2)` shots for each expectation value, so `precision=0.05` gives 400
   shots and a smaller value costs more.
-- `max_circuit_executions` bounds the cost. Boosting does not start a new stage once the
-  executions spent in `fit` reach the budget, so the last stage can go past it by one stage.
+- `max_circuit_executions` bounds the cost. With Qascade learners it is a hard cap, enforced inside
+  each stage's optimisation (see "Budgets").
   `usage_` on each learner and `n_circuit_executions_` on the booster count hardware-equivalent
   executions (see "Budgets"), not shots or seconds. To estimate a run, fit a small version on
   a fake backend and read `usage_.as_dict()`.
