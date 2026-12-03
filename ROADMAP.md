@@ -107,11 +107,11 @@ Speed, without compiled code yet:
 
 Hardware:
 
-- **In progress. Callbacks and logging.** A `monitor` argument of `fit`, as in scikit-learn's
+- **Done. Callbacks and logging.** A `monitor` argument of `fit`, as in scikit-learn's
   gradient boosting, called after every stage, for progress, custom stopping rules and
   checkpoints. Progress messages also go to the `logging` module.
-- **In progress. Checkpoint and resume.** Save a checkpoint after each stage, and resume an
-  interrupted fit.
+- **Done. Checkpoint and resume.** `qascade.callbacks.Checkpoint` saves after each stage, and a
+  resumed fit gives the same model as an uninterrupted one.
 - **Batching and sessions.** Expose `max_batch_size` (PUB chunking) on learners and boosters,
   and document IBM Runtime sessions and batch mode.
 - **A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
@@ -128,7 +128,8 @@ Models:
 
 - **More circuits.** Data re-uploading (encoding repeated between trainable layers), ZZ and IQP
   feature maps, and a hardware-efficient ansatz.
-  - In progress: the hardware-efficient ansatz, re-uploading and the registry.
+  - Done: the hardware-efficient ansatz, re-uploading and the registry. ZZ and IQP maps are
+    still to do.
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.

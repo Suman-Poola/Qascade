@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `monitor` argument of the boosters' `fit`, as in scikit-learn's gradient boosting. It is
+  called after every stage with the stage index, the model and a dict of progress values
+  (losses, circuit executions, elapsed time); returning a true value stops fitting. Inside
+  the monitor the model is a valid fitted model of the stages so far.
+- `qascade.callbacks.Checkpoint`, a monitor that saves the model every `every` stages
+  without ever leaving a corrupt file. Loading a checkpoint and fitting again with
+  `warm_start=True` gives the same model as an uninterrupted fit; for circuit learners,
+  `n_circuit_executions_` also counts re-evaluating the loaded stages.
+- The boosters send their progress messages to the `qascade.boosting` logger at INFO level,
+  whatever `verbose` is. Qascade installs a `NullHandler` on the `qascade` logger.
+- `qascade.circuits.hardware_efficient_ansatz`, also available as
+  `QNNRegressor(ansatz="hardware_efficient")`: layers of rotations and CZ entanglers, read
+  out as the mean of Z over all qubits.
+- Data re-uploading: `QNNRegressor(reuploading=k)` applies the feature map before each of
+  the first `k` blocks of the ansatz.
+- `register_ansatz` and `register_feature_map`, so custom circuits can be used by name.
 - `ROADMAP.md`: the work planned up to version 1.0, based on the audit in
   `memos/audit-v0.1.md`.
 - Tests that run every Python code block in the README and the documentation, and a CI step
@@ -33,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The boosters set their fitted attributes after every stage, so a fit that fails part way
+  keeps the stages completed before the failure.
+- A `warm_start` fit with early stopping continues the no-improvement count from the stored
+  validation scores instead of starting it again from zero.
 - Boosters take only boosting parameters. Configure the QCNN learner, its optimiser and its
   backend on the learner: `weak_learner=QNNRegressor(n_qubits=6, estimator=...)`. Grid
   search reaches these settings as `weak_learner__*`. Default models give identical results.

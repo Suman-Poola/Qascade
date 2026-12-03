@@ -338,6 +338,9 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         if "clip_inputs" not in state:  # saved before ``clip_inputs`` existed
             state = dict(state)
             state["clip_inputs"] = False
+        if "reuploading" not in state and "reuploading" in self._get_param_names():
+            state = dict(state)  # saved before data re-uploading existed
+            state["reuploading"] = 1
         if "learning_rate_init" not in state:
             state = dict(state)
             old = state.get("learning_rate", 0.1)

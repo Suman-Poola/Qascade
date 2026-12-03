@@ -845,6 +845,17 @@ def test_pickle_from_before_clip_inputs_loads_as_false() -> None:
     assert clone(old).clip_inputs is False
 
 
+def test_pickle_from_before_reuploading_loads_as_one() -> None:
+    model, X = _clip_model()
+    state = model.__getstate__()
+    del state["reuploading"]
+    old = QNNRegressor.__new__(QNNRegressor)
+    old.__setstate__(state)
+    assert old.get_params()["reuploading"] == 1
+    np.testing.assert_array_equal(old.predict(X), model.predict(X))
+    assert clone(old).reuploading == 1
+
+
 @pytest.mark.parametrize("batch_size", [None, 40])
 def test_fit_with_batch_collapse_matches_per_row_fit(batch_size, monkeypatch):
     rng = np.random.default_rng(5)
