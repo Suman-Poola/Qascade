@@ -80,6 +80,7 @@ def bench_engine(n_qubits: int, repeats: int) -> list[dict[str, Any]]:
     rows = []
     for batch in BATCH_SIZES:
         values = np.random.default_rng(0).uniform(0.0, 3.0, (batch, len(parameters)))
+        values[:, n_features:] = values[0, n_features:]  # one weight vector, as in training
         rows.append(
             {
                 "qubits": n_qubits,

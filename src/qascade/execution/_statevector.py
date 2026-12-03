@@ -491,7 +491,7 @@ class StatevectorEngine(ExpectationEngine):
         Number of samples simulated at once. ``None`` chooses a size that keeps a chunk's
         state arrays cache-sized (about ``2**14`` amplitudes, at least 16 samples), which is
         several times faster than one large array, and never exceeds about 64 MiB per state
-        array. Results do not depend on this setting.
+        array. Results agree to rounding error (about 1e-15) whatever this setting.
 
     Examples
     --------

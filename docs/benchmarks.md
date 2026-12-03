@@ -9,7 +9,8 @@ before and after a change and compare the two.
 **Engine.** On the default QCNN (an angle feature map followed by the QCNN ansatz, with the
 readout observable), the script compiles the circuit with `StatevectorEngine` and times
 `value_and_gradient` (with respect to the ansatz weights) and `expectation`. It does this for
-4, 6, 8 and 10 qubits and for batches of 32 and 300 parameter sets.
+4, 6, 8 and 10 qubits and for batches of 32 and 300 parameter sets. The feature angles differ
+between rows and the weights are the same in every row, as in training and prediction.
 
 **Fit.** It fits `QNNBoostRegressor` with three stages and `QNNRegressor` weak learners
 (10 optimiser iterations) on 300 synthetic regression samples, for 4 and 6 qubits. It reports
