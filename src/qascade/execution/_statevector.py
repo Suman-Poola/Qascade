@@ -21,25 +21,33 @@ from qascade.execution._base import CompiledCircuit, ExpectationEngine, _positiv
 
 __all__ = ["StatevectorCompiledCircuit", "StatevectorEngine"]
 
-#: Amplitudes per state array when ``max_batch_size`` is None: 2**22 complex128 numbers are
-#: 64 MiB; the backward pass holds a stacked array twice that size.
+#: Upper bound on amplitudes per state array when ``max_batch_size`` is None: 2**22 complex128
+#: numbers are 64 MiB; the backward pass holds a stacked array twice that size.
 _AUTO_AMPLITUDES = 2**22
+#: Preferred amplitudes per chunk when ``max_batch_size`` is None: small enough that a chunk's
+#: working set stays in cache, which makes every gate several times faster than on one big array.
+_CACHE_AMPLITUDES = 2**14
+#: Fewest samples per automatic chunk, so that the per-gate Python overhead stays amortised.
+_MIN_CHUNK = 16
 
 _Complex = NDArray[np.complex128]
 _Float = NDArray[np.float64]
 
 
 #: Up to this many qubits, runs of consecutive fixed gates are fused into one dense matrix.
+#: Above it, only runs of permutation-and-phase gates are fused (see ``_MonomialStep``).
 _DENSE_MAX_QUBITS = 6
 
 
 class _TensorStep:
     """A fixed k-qubit unitary applied by tensor contraction to states of shape (B, 2**N)."""
 
-    __slots__ = ("adjoint", "axes", "num_axes", "shape", "tensor")
+    __slots__ = ("adjoint", "axes", "matrix", "num_axes", "qubits", "shape", "tensor")
 
     def __init__(self, matrix: _Complex, qubits: tuple[int, ...], num_qubits: int) -> None:
         k = len(qubits)
+        self.matrix = matrix
+        self.qubits = qubits
         shape = (2,) * (2 * k)
         self.tensor = np.ascontiguousarray(matrix.reshape(shape))
         self.adjoint = np.ascontiguousarray(matrix.conj().T.reshape(shape))
@@ -106,6 +114,56 @@ class _DenseStep:
         return (self.backward if inverse else self.forward).apply(state)
 
 
+class _MonomialStep:
+    """A run of permutation-and-phase gates: ``out[:, j] = phase[j] * state[:, source[j]]``.
+
+    Any product of cx, cz, swap, x, s, t, ccx, constant rz, ... is one gather and one phase
+    vector of length ``2**n``, however many qubits there are; no dense matrix is built.
+    """
+
+    __slots__ = ("backward", "forward")
+
+    def __init__(self, source: NDArray[np.intp], phase: _Complex) -> None:
+        inverse = np.argsort(source)
+        self.forward = self._compact(source, phase)
+        self.backward = self._compact(inverse, phase.conj()[inverse])
+
+    @staticmethod
+    def _compact(
+        source: NDArray[np.intp], phase: _Complex
+    ) -> tuple[NDArray[np.intp] | None, _Complex]:
+        identity = np.array_equal(source, np.arange(len(source)))
+        return (None if identity else source), np.ascontiguousarray(phase)
+
+    def apply(self, state: _Complex, inverse: bool) -> _Complex:
+        source, phase = self.backward if inverse else self.forward
+        if source is None:
+            return state * phase
+        return state[:, source] * phase
+
+
+def _monomial_gate(step: _TensorStep, num_qubits: int) -> tuple[NDArray[np.intp], _Complex] | None:
+    """Return the (source, phase) pair of a fixed gate on all qubits, or None if not monomial."""
+    matrix = step.matrix
+    nonzero = matrix != 0
+    if not (np.all(nonzero.sum(axis=0) == 1) and np.all(nonzero.sum(axis=1) == 1)):
+        return None
+    k = len(step.qubits)
+    column = np.argmax(nonzero, axis=1)  # the only input that feeds each output row
+    local_phase = matrix[np.arange(2**k), column]
+    index = np.arange(2**num_qubits)
+    local = np.zeros_like(index)
+    mask = 0
+    for j, qubit in enumerate(step.qubits):
+        local |= ((index >> qubit) & 1) << j
+        mask |= 1 << qubit
+    scatter = np.zeros(2**k, dtype=index.dtype)
+    for j, qubit in enumerate(step.qubits):
+        scatter |= ((np.arange(2**k) >> j) & 1) << qubit
+    source = (index & ~mask) | scatter[column[local]]
+    return source, np.ascontiguousarray(local_phase[local])
+
+
 class _RotationStep:
     """``exp(-i theta / 2 * P)`` for a Pauli string P, with a per-sample angle.
 
@@ -135,7 +193,10 @@ class _RotationStep:
         self.slope = rotation.coefficient
         self.offset = rotation.offset
 
-    def angles(self, values: _Float) -> _Float:
+    def angles(self, values: _Float, constant: NDArray[np.bool_]) -> float | _Float:
+        """Per-sample angles, or one scalar angle if the column is the same for all samples."""
+        if constant[self.column]:
+            return float(self.slope * values[0, self.column] + self.offset)
         return self.slope * values[:, self.column] + self.offset
 
     def pauli(self, state: _Complex) -> _Complex:
@@ -143,17 +204,33 @@ class _RotationStep:
             return self.factor * state[:, self.perm]
         return self.factor * state
 
-    def apply(self, state: _Complex, theta: _Float) -> _Complex:
-        half = 0.5 * theta[:, None]
-        c = np.cos(half)
-        s = np.sin(half)
-        if self.perm is not None:
-            return c * state + s * (self.minus_i_factor * state[:, self.perm])
-        # Diagonal Pauli: a single phase multiplication, exp(-i theta/2 * (+-1)).
-        return state * (c + s * self.minus_i_factor)
+    def apply(self, state: _Complex, theta: float | _Float) -> _Complex:
+        """Rotate ``state`` in place and return it."""
+        if isinstance(theta, float):
+            c = np.cos(0.5 * theta)
+            s = np.sin(0.5 * theta)
+            if self.perm is None:
+                # Diagonal Pauli: a single phase multiplication, exp(-i theta/2 * (+-1)).
+                state *= c + s * self.minus_i_factor
+                return state
+            moved = state[:, self.perm]
+            moved *= s * self.minus_i_factor
+        else:
+            half = 0.5 * theta[:, None]
+            c = np.cos(half)
+            s = np.sin(half)
+            if self.perm is None:
+                state *= c + s * self.minus_i_factor
+                return state
+            moved = state[:, self.perm]
+            moved *= s
+            moved *= self.minus_i_factor
+        state *= c
+        state += moved
+        return state
 
 
-_Step = _TensorStep | _DenseStep | _RotationStep
+_Step = _TensorStep | _DenseStep | _MonomialStep | _RotationStep
 
 
 def _fuse(steps: list[_Step], dim: int) -> list[_Step]:
@@ -175,6 +252,26 @@ def _fuse(steps: list[_Step], dim: int) -> list[_Step]:
     return fused
 
 
+def _fuse_monomial(steps: list[_Step], num_qubits: int) -> list[_Step]:
+    """Merge each run of consecutive monomial fixed gates into one gather-and-phase step."""
+    fused: list[_Step] = []
+    run: tuple[NDArray[np.intp], _Complex] | None = None
+    for step in steps:
+        pair = _monomial_gate(step, num_qubits) if isinstance(step, _TensorStep) else None
+        if pair is not None:
+            source, phase = pair
+            # Output j takes the earlier run's output source[j], then this gate's phase.
+            run = pair if run is None else (run[0][source], phase * run[1][source])
+            continue
+        if run is not None:
+            fused.append(_MonomialStep(*run))
+            run = None
+        fused.append(step)
+    if run is not None:
+        fused.append(_MonomialStep(*run))
+    return fused
+
+
 def _fixed_matrix(info: InstructionInfo) -> _Complex:
     operation = info.operation
     try:
@@ -190,6 +287,11 @@ def _fixed_matrix(info: InstructionInfo) -> _Complex:
                 "primitive that accepts it."
             ) from exc
     return np.asarray(matrix, dtype=np.complex128)
+
+
+def _constant_columns(values: _Float) -> NDArray[np.bool_]:
+    """Columns that are identical for every sample, as when training with shared weights."""
+    return np.asarray((values == values[:1]).all(axis=0), dtype=np.bool_)
 
 
 class StatevectorCompiledCircuit(CompiledCircuit):
@@ -232,7 +334,8 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         self.num_qubits = n_qubits
         self._dim = 2**n_qubits
         if max_batch_size is None:
-            self._chunk = max(1, _AUTO_AMPLITUDES // self._dim)
+            cache_friendly = max(_MIN_CHUNK, _CACHE_AMPLITUDES // self._dim)
+            self._chunk = max(1, min(cache_friendly, _AUTO_AMPLITUDES // self._dim))
         else:
             self._chunk = max_batch_size
 
@@ -249,6 +352,8 @@ class StatevectorCompiledCircuit(CompiledCircuit):
                 raise NotSupportedError(self._unsupported_message(info))
         if n_qubits <= _DENSE_MAX_QUBITS:
             steps = _fuse(steps, self._dim)
+        else:
+            steps = _fuse_monomial(steps, n_qubits)
 
         # Fixed gates before the first rotation give the same state for every sample.
         first = next((i for i, s in enumerate(steps) if isinstance(s, _RotationStep)), len(steps))
@@ -285,26 +390,31 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         return f"Unsupported {info.reason}. {advice}"
 
     # ------------------------------------------------------------------ simulation
-    def _forward(self, values: _Float) -> _Complex:
+    def _forward(self, values: _Float, constant: NDArray[np.bool_]) -> _Complex:
         state: _Complex = np.repeat(self._initial, values.shape[0], axis=0)
         for step in self._steps:
             if isinstance(step, _RotationStep):
-                state = step.apply(state, step.angles(values))
+                state = step.apply(state, step.angles(values, constant))
             else:
                 state = step.apply(state, inverse=False)
         return state
 
     def _observe(self, state: _Complex) -> tuple[_Float, _Complex]:
         applied = np.asarray(self._operator @ state.T, dtype=np.complex128).T
-        value = np.einsum("ij,ij->i", state.conj(), applied).real
-        return np.asarray(value, dtype=np.float64), applied
+        # Re <psi|O psi> from the real and imaginary parts, without a conjugated copy.
+        value = np.einsum("ij,ij->i", state.real, applied.real)
+        value += np.einsum("ij,ij->i", state.imag, applied.imag)
+        return value, applied
 
     def _batches(self, n: int) -> list[slice]:
         return [slice(i, min(i + self._chunk, n)) for i in range(0, n, self._chunk)]
 
     def _expectation(self, values: _Float) -> _Float:
         return np.concatenate(
-            [self._observe(self._forward(values[b]))[0] for b in self._batches(len(values))]
+            [
+                self._observe(self._forward(values[b], _constant_columns(values[b])))[0]
+                for b in self._batches(len(values))
+            ]
         )
 
     def _value_and_gradient(self, values: _Float, wrt: tuple[int, ...]) -> tuple[_Float, _Float]:
@@ -331,29 +441,34 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         num_columns: int,
     ) -> tuple[_Float, _Float]:
         n = values.shape[0]
-        state = self._forward(values)
+        constant = _constant_columns(values)
+        state = self._forward(values, constant)
         value, applied = self._observe(state)
         gradient = np.zeros((n, num_columns), dtype=np.float64)
         if not needed:
             return value, gradient
         # Propagate psi and lambda = O psi backwards together, stacked on the batch axis.
         stacked: _Complex = np.concatenate([state, applied], axis=0)
-        doubled = np.concatenate([values, values], axis=0)
         first = needed[0]
         needed_set = set(needed)
         for i in range(len(self._steps) - 1, first - 1, -1):
             step = self._steps[i]
             if i in needed_set:
                 assert isinstance(step, _RotationStep)
-                psi = stacked[:n]
                 lam = stacked[n:]
-                overlap = np.einsum("ij,ij->i", lam.conj(), step.pauli(psi))
-                # d<O>/d(theta) = Im <lambda| P |psi> for exp(-i theta/2 P).
-                gradient[:, position[step.column]] += step.slope * overlap.imag
+                moved = step.pauli(stacked[:n])
+                # d<O>/d(theta) = Im <lambda| P |psi> = sum(Re(l) Im(p) - Im(l) Re(p)) for
+                # exp(-i theta/2 P).
+                overlap = np.einsum("ij,ij->i", lam.real, moved.imag)
+                overlap -= np.einsum("ij,ij->i", lam.imag, moved.real)
+                gradient[:, position[step.column]] += step.slope * overlap
             if i == first:
                 continue  # nothing earlier is needed: skip un-applying the first rotation
             if isinstance(step, _RotationStep):
-                stacked = step.apply(stacked, -step.angles(doubled))
+                theta = step.angles(values, constant)
+                if not isinstance(theta, float):
+                    theta = np.concatenate([theta, theta])
+                stacked = step.apply(stacked, -theta)
             else:
                 stacked = step.apply(stacked, inverse=True)
         return value, gradient
@@ -373,8 +488,10 @@ class StatevectorEngine(ExpectationEngine):
     max_qubits : int, default=20
         Largest circuit accepted; memory grows as ``2**num_qubits`` per sample.
     max_batch_size : int or None, default=None
-        Number of samples simulated at once. ``None`` chooses a size that keeps each state
-        array below about 64 MiB. Results do not depend on this setting.
+        Number of samples simulated at once. ``None`` chooses a size that keeps a chunk's
+        state arrays cache-sized (about ``2**14`` amplitudes, at least 16 samples), which is
+        several times faster than one large array, and never exceeds about 64 MiB per state
+        array. Results do not depend on this setting.
 
     Examples
     --------

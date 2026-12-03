@@ -11,7 +11,7 @@ from qiskit.circuit.library import Initialize, UnitaryGate
 from qiskit.quantum_info import SparsePauliOp, Statevector, random_unitary
 
 from qascade.exceptions import NotSupportedError
-from qascade.execution import ResourceUsage, StatevectorEngine
+from qascade.execution import ResourceUsage, StatevectorEngine, _statevector
 from qascade.execution._analysis import analyze_circuit
 
 ONE_QUBIT_ROTATIONS = ("rx", "ry", "rz", "p")
@@ -329,6 +329,79 @@ def test_usage_accounting():
     assert compiled.usage == ResourceUsage(16, 9, 48 + 2)
 
 
+def monomial_circuit(num_qubits, num_gates, rng):
+    """Random circuit whose fixed gates are all permutation-and-phase gates."""
+    params = ParameterVector("w", 4)
+    qc = QuantumCircuit(num_qubits)
+    for _ in range(num_gates):
+        kind = rng.integers(6)
+        a, b, c = (int(q) for q in rng.choice(num_qubits, size=3, replace=False))
+        if kind == 0:
+            qc.cx(a, b)
+        elif kind == 1:
+            qc.cz(a, b)
+        elif kind == 2:
+            qc.swap(a, b)
+        elif kind == 3:
+            getattr(qc, ("x", "s", "t", "sdg")[rng.integers(4)])(a)
+        elif kind == 4:
+            qc.ccx(a, b, c)
+        else:
+            qc.rz(float(rng.uniform(-np.pi, np.pi)), a)  # bound angle: a diagonal fixed gate
+        if rng.random() < 0.3:
+            qc.ry(float(rng.normal()) * params[rng.integers(4)] + 0.2, a)
+    return qc
+
+
+@pytest.mark.parametrize("num_qubits", [7, 8])
+def test_monomial_fusion_above_dense_limit(num_qubits):
+    rng = np.random.default_rng(31 * num_qubits)
+    for _ in range(4):
+        qc = monomial_circuit(num_qubits, 60, rng)
+        obs = random_observable(num_qubits, rng)
+        compiled = StatevectorEngine().compile(qc, obs)
+        steps = compiled._steps
+        rotations = sum(isinstance(s, _statevector._RotationStep) for s in steps)
+        monomials = sum(isinstance(s, _statevector._MonomialStep) for s in steps)
+        # Every run of fixed gates between rotations became a single gather-and-phase step.
+        assert monomials <= rotations
+        assert len(steps) == rotations + monomials
+        values = rng.uniform(-np.pi, np.pi, size=(3, compiled.num_parameters))
+        expected = reference_values(qc, obs, compiled.parameters, values)
+        np.testing.assert_allclose(compiled.expectation(values), expected, rtol=0, atol=1e-10)
+        value, grad = compiled.value_and_gradient(values, range(compiled.num_parameters))
+        np.testing.assert_allclose(value, expected, rtol=0, atol=1e-10)
+        fd = finite_difference(compiled, values, range(compiled.num_parameters))
+        np.testing.assert_allclose(grad, fd, rtol=0, atol=1e-7)
+
+
+def test_non_monomial_fixed_gates_above_dense_limit():
+    rng = np.random.default_rng(5)
+    params = ParameterVector("w", 3)
+    qc = QuantumCircuit(8)
+    qc.cx(0, 7)
+    qc.h(3)  # not monomial: stays a tensor step between monomial runs
+    qc.s(3)
+    qc.ry(params[0], 3)
+    qc.append(UnitaryGate(random_unitary(4, seed=9)), [6, 2])
+    qc.ccx(1, 6, 4)
+    qc.swap(4, 5)
+    qc.rzz(2 * params[1] + 0.3, 4, 5)
+    qc.append(UnitaryGate(random_unitary(8, seed=10)), [7, 0, 5])
+    qc.cz(2, 3)
+    qc.rx(params[2], 0)
+    obs = random_observable(8, rng)
+    compiled = StatevectorEngine().compile(qc, obs)
+    kinds = {type(s) for s in compiled._steps}
+    assert _statevector._TensorStep in kinds
+    assert _statevector._MonomialStep in kinds
+    values = rng.uniform(-np.pi, np.pi, size=(4, 3))
+    expected = reference_values(qc, obs, compiled.parameters, values)
+    value, grad = compiled.value_and_gradient(values, [0, 1, 2])
+    np.testing.assert_allclose(value, expected, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(grad, finite_difference(compiled, values, [0, 1, 2]), atol=1e-7)
+
+
 # --------------------------------------------------------------------------- batching
 
 
@@ -345,6 +418,60 @@ def test_chunking_gives_identical_results():
     np.testing.assert_allclose(v1, v2, atol=1e-13)
     np.testing.assert_allclose(g1, g2, atol=1e-13)
     assert full.usage == chunked.usage
+
+
+def test_automatic_chunk_is_cache_friendly_and_capped():
+    qc = QuantumCircuit(10)
+    obs = SparsePauliOp("Z" * 10)
+    small = StatevectorEngine().compile(QuantumCircuit(4), SparsePauliOp("ZZZZ"))
+    large = StatevectorEngine().compile(qc, obs)
+    huge = StatevectorEngine(max_qubits=22).compile(QuantumCircuit(22), SparsePauliOp("Z" * 22))
+    assert small._chunk == _statevector._CACHE_AMPLITUDES // 2**4
+    assert large._chunk == _statevector._CACHE_AMPLITUDES // 2**10
+    assert huge._chunk == max(1, _statevector._AUTO_AMPLITUDES // 2**22)  # the memory cap wins
+    assert StatevectorEngine(max_batch_size=5).compile(qc, obs)._chunk == 5
+
+
+@pytest.mark.parametrize("num_qubits", [3, 8])
+def test_chunk_size_independence_with_fixed_and_per_sample_columns(num_qubits):
+    rng = np.random.default_rng(40 + num_qubits)
+    qc = random_circuit(num_qubits, 50, rng, num_parameters=5)
+    obs = random_observable(num_qubits, rng)
+    parameters = tuple(qc.parameters)
+    x = rng.uniform(-3, 3, size=(23, len(parameters)))
+    x[:, 2:] = x[0, 2:]  # training-like: some columns identical across the batch
+    wrt = list(range(len(parameters)))
+    results = []
+    for size in (None, 1, 4, 23, 100):
+        compiled = StatevectorEngine(max_batch_size=size).compile(qc, obs, parameters)
+        results.append((compiled.expectation(x), *compiled.value_and_gradient(x, wrt)))
+    for other in results[1:]:
+        for got, want in zip(other, results[0], strict=True):
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("num_qubits", [3, 7])
+def test_batch_constant_angles_match_per_sample_path(num_qubits, monkeypatch):
+    rng = np.random.default_rng(60 + num_qubits)
+    qc = random_circuit(num_qubits, 40, rng, num_parameters=4)
+    obs = random_observable(num_qubits, rng)
+    parameters = tuple(qc.parameters)
+    assert len(parameters) == 4
+    compiled = StatevectorEngine().compile(qc, obs, parameters)
+    x = rng.uniform(-3, 3, size=(9, 4))
+    x[:, 1] = x[0, 1]
+    x[:, 3] = x[0, 3]
+    constant = _statevector._constant_columns(x)
+    assert constant.tolist() == [False, True, False, True]
+    fast = (compiled.expectation(x), *compiled.value_and_gradient(x, [0, 1, 2, 3]))
+    monkeypatch.setattr(
+        _statevector, "_constant_columns", lambda values: np.zeros(values.shape[1], dtype=bool)
+    )
+    slow = (compiled.expectation(x), *compiled.value_and_gradient(x, [0, 1, 2, 3]))
+    for got, want in zip(fast, slow, strict=True):
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-12)
+    expected = reference_values(qc, obs, compiled.parameters, x)
+    np.testing.assert_allclose(fast[0], expected, rtol=0, atol=1e-10)
 
 
 # --------------------------------------------------------------------------- errors
