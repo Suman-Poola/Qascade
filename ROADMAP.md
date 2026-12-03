@@ -136,10 +136,10 @@ Models:
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.
-- **In progress. Cheaper multiclass.** One circuit read out with K observables per stage instead of K
-  circuits, which needs about K times fewer circuit executions.
-  - Done: engines evaluate several observables per circuit. To do: the shared-weights learner
-    and the `multiclass="shared"` option of `QNNBoostClassifier`.
+- **Done. Cheaper multiclass.** One circuit read out with K observables per stage instead of K
+  circuits, which needs about K times fewer circuit executions:
+  `QNNBoostClassifier(multiclass="shared")`, opt-in because accuracy can be lower. Later: a
+  K-1 variant that frees one readout qubit.
 - **Done. Losses:** quantile and Poisson.
 - **Done. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Done. Optimisers:** learning-rate schedules and gradient clipping for Adam, and

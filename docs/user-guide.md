@@ -341,10 +341,12 @@ qubits. They all commute, so one measurement basis gives the `K` values and a st
 of the executions. The weights minimise the sum of the `K` squared errors against the `K` columns of
 the negative gradient, and each output gets its own closed-form affine readout.
 
-The price is capacity: `K` outputs share one circuit and one set of weights. On the problems we
-tried the accuracy was similar to the default and often slightly lower, so treat the option as a way
-to cut the cost of a multiclass fit (or to fit more stages for the same budget), not as a way to
-gain accuracy.
+The price is capacity: `K` outputs share one circuit and one set of weights. With the
+hardware-efficient ansatz and 10 stages, iris (4 qubits) reached 0.973 training accuracy against
+0.98 for the default, at exactly a third of the executions, but a harder 4-class problem (6
+qubits, 200 rows) fell from 0.76 to 0.625 at a quarter. Treat the option as a way to cut the cost
+of a multiclass fit, or to spend the savings on more stages or iterations, and compare both modes
+on your data; it is not a way to gain accuracy.
 
 The circuit needs at least `K` readout qubits. The default QCNN reads out a single qubit, so use
 `ansatz="hardware_efficient"`, which reads out every qubit, with `n_qubits >= K` (or a shallower

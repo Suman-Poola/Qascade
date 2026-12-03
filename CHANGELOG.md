@@ -11,9 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `QNNBoostClassifier(multiclass="shared")`: for `K > 2` classes, one circuit per stage with
   shared weights, read out by `K` single-Z observables on `K` qubits, instead of `K` learners per
-  stage, so a stage costs about `1/K` of the circuit executions. Accuracy is similar to or slightly
-  below the default `multiclass="independent"` (unchanged); it needs a `QNNRegressor` circuit with
-  at least `K` readout qubits, for example `ansatz="hardware_efficient"`.
+  stage, so a stage costs about `1/K` of the circuit executions. Accuracy can be lower than with
+  the default `multiclass="independent"` (unchanged), slightly on iris and clearly on a harder
+  4-class problem. It needs a `QNNRegressor` circuit with at least `K` readout qubits, for
+  example `ansatz="hardware_efficient"`.
 - Execution engines accept a list or tuple of observables: `compile(circuit, [O1, ..., OK])` gives a
   compiled circuit with `n_outputs = K` whose `expectation` returns `(n, K)`, `value_and_gradient`
   `(n, K)` and `(n, K, G)`, and `value_and_weighted_gradient` takes `(n, K)` row weights. Circuit

@@ -1513,9 +1513,9 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
         negative gradient. ``"shared"`` fits *one* circuit per stage with a single set of
         weights, read out by ``K`` single-``Z`` observables on ``K`` distinct qubits; one
         measurement basis gives all ``K`` values, so a stage costs about ``1/K`` of the circuit
-        executions of ``"independent"`` (see ``n_circuit_executions_``). Its accuracy is similar
-        to, and on small problems often slightly below, ``"independent"``: it is a cost option,
-        not an accuracy gain. It needs ``weak_learner=None`` or a
+        executions of ``"independent"`` (see ``n_circuit_executions_``). Its accuracy can be
+        lower than ``"independent"``, slightly on easy problems and clearly on harder ones: it
+        is a cost option, not an accuracy gain. It needs ``weak_learner=None`` or a
         :class:`~qascade.learners.QNNRegressor` whose circuit has at least ``K`` readout qubits
         (with the default QCNN, which reads out one qubit, it does not; use
         ``QNNRegressor(ansatz="hardware_efficient")``, which reads out every qubit, with

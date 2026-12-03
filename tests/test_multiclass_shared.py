@@ -151,6 +151,7 @@ def test_usage_counts_each_row_once():
     assert model._get_compiled().execution_cost(7) == _SharedOutputQNNRegressor.prediction_cost(7)
 
 
+@pytest.mark.filterwarnings("ignore:COBYLA. Invalid MAXFUN:UserWarning")
 @pytest.mark.parametrize("optimizer", OPTIMIZERS)
 def test_every_optimizer_runs(optimizer):
     X, Y = _xy(n=12)
