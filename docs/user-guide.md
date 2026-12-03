@@ -593,6 +593,41 @@ major or minor version on load gives a warning.
     The model file contains a pickle. Loading it can execute arbitrary code. Never call
     `load_model` on a file from an untrusted source.
 
+### Exporting a circuit to OpenQASM 3
+
+`to_qasm3()` returns the fitted circuit of a `QNNRegressor` or `CircuitRegressor` as an OpenQASM 3
+program, with the trained weights bound and the feature parameters left as `input float[64]`
+declarations. The inputs are the values from `feature_parameter_values(X)`, which are the angles
+after Qascade's input scaling (and after the derived-feature transform of the `"zz"` and `"iqp"`
+maps), not raw features. The observable is `observable_`. The affine readout `a * <O> + b` is not
+in the program, so apply it yourself, or use `predict`.
+
+```python
+from qiskit import qasm3
+from qiskit.quantum_info import Statevector
+from sklearn.datasets import make_moons
+
+from qascade import QNNRegressor
+
+X, y = make_moons(40, noise=0.2, random_state=0)
+reg = QNNRegressor(n_qubits=4, max_iter=3, random_state=0).fit(X, y)
+
+program = reg.to_qasm3()
+print(program.splitlines()[2])  # input float[64] _x_0_;
+circuit = qasm3.loads(program)
+by_name = {p.name: p for p in circuit.parameters}
+
+angles = reg.feature_parameter_values(X[:2])
+for row in range(2):
+    binding = {by_name[f"_x_{j}_"]: angles[row, j] for j in range(angles.shape[1])}
+    state = Statevector(circuit.assign_parameters(binding))
+    print(round(state.expectation_value(reg.observable_).real, 6))
+```
+
+The declared names are the circuit's parameter names with each character other than a letter,
+digit or underscore replaced by `_`, and a leading `_` added. The feature `x[0]` of `QNNRegressor`
+becomes `_x_0_`. Bind the inputs by name, because the declarations do not follow feature order.
+
 ## Early stopping
 
 Set `n_iter_no_change` to an integer to hold out `validation_fraction` of the training rows

@@ -54,6 +54,7 @@ from typing import Any, ClassVar, Self, TypeAlias, TypeVar, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from qiskit import qasm3
 from qiskit.circuit import Parameter, QuantumCircuit
 from qiskit.primitives import BaseEstimatorV2
 from qiskit.quantum_info import SparsePauliOp
@@ -360,6 +361,18 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         subset of every stage.
         """
         raise NotImplementedError
+
+    @property
+    def observable_(self) -> SparsePauliOp | tuple[SparsePauliOp, ...]:
+        """The measured observable of the fitted circuit.
+
+        A tuple with one observable per output for the multi-output learner used by
+        ``QNNBoostClassifier(multiclass="shared")``. It is not part of :meth:`to_qasm3`, whose
+        program only prepares the state.
+        """
+        check_is_fitted(self)
+        observable = self._observable
+        return tuple(observable) if isinstance(observable, list) else observable
 
     # ------------------------------------------------------------------ sklearn protocol
 
@@ -781,6 +794,90 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
         outputs = self._outputs(angles)
         slope, intercept = self.readout_
         return np.asarray(slope * outputs + intercept, dtype=np.float64)
+
+    def feature_parameter_values(self, X: ArrayLike) -> FloatArray:
+        """Values of the feature parameters of the fitted circuit for raw inputs ``X``.
+
+        These are the angles that :meth:`predict` feeds to the circuit: the input scaling
+        fitted at ``fit`` (with clipping if ``clip_inputs=True``), then the derived-feature
+        transform of the ``"zz"`` and ``"iqp"`` maps. Column ``j`` is the value of the ``j``-th
+        feature parameter, the one :meth:`to_qasm3` declares as an input.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Raw inputs, as for :meth:`predict`.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_feature_parameters)
+            Feature-parameter values. ``n_feature_parameters`` equals ``n_features`` unless the
+            feature map derives parameters (``"zz"`` and ``"iqp"`` maps), then it is larger.
+            No circuit is executed.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> X = np.linspace(0, 1, 20).reshape(-1, 1)
+        >>> model = QNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, X[:, 0])
+        >>> model.feature_parameter_values(X[:3]).shape
+        (3, 1)
+        """
+        check_is_fitted(self)
+        X_arr = validate_data(self, X, reset=False, dtype=np.float64)
+        angles = self._derive_parameters(self._scale_inputs(X_arr, clip=self.clip_inputs))
+        return np.asarray(angles, dtype=np.float64)
+
+    def to_qasm3(self) -> str:
+        """Export the fitted circuit as an OpenQASM 3 program, with the trained weights bound.
+
+        The trained weights ``weights_`` are bound to their values and the feature parameters
+        stay free. The program is what :func:`qiskit.qasm3.dumps` writes for that circuit: each
+        feature parameter is declared as ``input float[64] <name>;`` and the state is prepared
+        by the gates that follow. The declared name is the circuit parameter's name, with each
+        character that is not a letter, digit or underscore replaced by ``_``, and a leading
+        ``_`` added when the result is not a valid identifier. For the default
+        ``QNNRegressor`` feature map the input ``x[0]`` is declared as ``_x_0_``. The
+        declarations follow qiskit's parameter order, which need not be the feature order, so
+        bind the inputs by name.
+
+        The values to bind are the feature-parameter values of :meth:`feature_parameter_values`,
+        which are the angles after the input scaling (and after the derived-feature transform
+        of the ``"zz"`` and ``"iqp"`` maps), not the raw features. The expectation value of
+        the program's state under :attr:`observable_` is the circuit output ``<O>``. The
+        classical affine readout ``a * <O> + b`` (and the target scaling) is not part of the
+        program, and neither is the observable.
+
+        Returns
+        -------
+        str
+            The OpenQASM 3 program, starting with ``OPENQASM 3.0;``.
+
+        Raises
+        ------
+        sklearn.exceptions.NotFittedError
+            If the learner is not fitted.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> X = np.linspace(0, 1, 20).reshape(-1, 1)
+        >>> model = QNNRegressor(n_qubits=2, max_iter=5, random_state=0).fit(X, X[:, 0])
+        >>> program = model.to_qasm3()
+        >>> program.startswith("OPENQASM 3.0;")
+        True
+        >>> "input float[64] _x_0_;" in program
+        True
+        """
+        check_is_fitted(self)
+        weight_params = self._parameters[self._n_feature_parameters :]
+        in_circuit = set(self._circuit.parameters)
+        values = {
+            param: float(value)
+            for param, value in zip(weight_params, self.weights_, strict=True)
+            if param in in_circuit
+        }
+        return str(qasm3.dumps(self._circuit.assign_parameters(values)))
 
 
 class CircuitRegressor(_BaseCircuitRegressor):

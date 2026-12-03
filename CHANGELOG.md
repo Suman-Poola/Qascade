@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `to_qasm3()` exports a fitted `QNNRegressor` or `CircuitRegressor` circuit as an OpenQASM 3 program with the trained weights bound (`feature_parameter_values(X)` gives the inputs, `observable_` the observable).
 - `QNNBoostClassifier(multiclass="shared")`: for `K > 2` classes, one circuit per stage with
   shared weights, read out by `K` single-Z observables on `K` qubits, instead of `K` learners per
   stage, so a stage costs about `1/K` of the circuit executions. Accuracy can be lower than with
