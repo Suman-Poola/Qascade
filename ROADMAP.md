@@ -200,10 +200,12 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
 - **Freeze the API.** Review it once more, including the name `estimator` for Qiskit primitives
   (decision 15). Then freeze it and document the deprecation policy.
 - **Documentation:**
-  - a versioned, hosted site;
-  - tutorials: a first model, running on IBM hardware, custom circuits, and classical baselines;
-  - a background page drawn from the design memo, an FAQ and the benchmark results;
-  - an examples gallery, and an Examples section for every public method.
+  - a versioned, hosted site (the Read the Docs configuration is ready; the project still has
+    to be imported on readthedocs.org);
+  - done: tutorials (a first model, running on IBM hardware, custom circuits, and classical
+    baselines), a background page drawn from the design memo, an FAQ, and an examples
+    gallery with four scripts, all run by the documentation tests;
+  - an Examples section for every public method.
 - **JOSS paper.** JOSS expects about six months of public development history, so the earliest
   submission is about mid-May 2027.
 

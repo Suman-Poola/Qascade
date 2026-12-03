@@ -89,10 +89,16 @@ EXAMPLES = sorted((ROOT / "examples").glob("*.py"))
 @pytest.mark.slow
 @pytest.mark.parametrize("script", EXAMPLES, ids=lambda p: p.name)
 def test_example_script_runs(script: Path, tmp_path: Path) -> None:
-    """Each script in examples/ runs to completion (the figure goes next to the script)."""
+    """Each script in examples/ runs to completion.
+
+    A copy runs from a temporary directory: the scripts save their figure next to themselves,
+    and the tests must not overwrite the committed images.
+    """
+    copy = tmp_path / script.name
+    copy.write_bytes(script.read_bytes())
     env = {**os.environ, "MPLBACKEND": "Agg", "PYTHONIOENCODING": "utf-8"}
     result = subprocess.run(
-        [sys.executable, str(script)],
+        [sys.executable, str(copy)],
         cwd=tmp_path,
         env=env,
         capture_output=True,
