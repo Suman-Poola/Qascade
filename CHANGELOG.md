@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gradients agree with 0.1.0rc1 to about 1e-15; after training, predictions can differ in
   the eighth decimal place.
 - The benchmark suite uses one weight vector for every row, as in training.
+- Public type hints name what they accept (weak learners, pass managers, Qiskit Estimator
+  primitives, optimisers) instead of `Any`; `fit` and `attach` return `Self`. Runtime
+  behaviour is unchanged.
 
 ### Deprecated
 
