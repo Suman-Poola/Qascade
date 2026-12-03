@@ -9,6 +9,7 @@ modules are public:
 |--------|--------------|
 | `qascade` | `CircuitRegressor`, `QNNBoostClassifier`, `QNNBoostRegressor`, `QNNRegressor`, `__version__`, `load_model`, `save_model` |
 | `qascade.boosting` | `QNNBoostClassifier`, `QNNBoostRegressor`, `expected_failed_checks` |
+| `qascade.callbacks` | `Checkpoint` |
 | `qascade.learners` | `CircuitRegressor`, `QNNRegressor` |
 | `qascade.circuits` | `angle_feature_map`, `build_qcnn`, `conv_block`, `get_ansatz`, `get_feature_map`, `pool_block`, `qcnn_ansatz`, `readout_observable` |
 | `qascade.losses` | `AbsoluteError`, `BaseLoss`, `CustomLoss`, `HuberLoss`, `LogLoss`, `MultinomialLoss`, `SquaredError`, `get_loss` |
@@ -58,6 +59,10 @@ Loading runs a pickle, so only load files from a source you trust.
       members:
         - QNNRegressor
         - CircuitRegressor
+
+## Callbacks
+
+::: qascade.callbacks
 
 ## Saving and loading
 

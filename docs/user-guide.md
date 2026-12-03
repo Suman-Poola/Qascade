@@ -314,6 +314,67 @@ model = QNNBoostClassifier(
 print(model.n_estimators_, model.validation_score_.shape)
 ```
 
+## Monitoring, checkpoints and resuming
+
+`fit` accepts a `monitor`, as scikit-learn's gradient boosting does. It is called as
+`monitor(i, model, info)` after every stage, where `i` is the 0-based index of the stage just
+fitted. `info` is a dict with stable keys: `stage` (stages so far), `train_loss`,
+`validation_loss` (`None` without early stopping), `oob_improvement` (`None` unless
+`subsample < 1`), `n_circuit_executions` and `elapsed_seconds`. Return a true value to stop
+after that stage; the stages so far are kept. (scikit-learn passes `locals()` instead of a
+documented dict.) Inside the monitor `model` is a valid fitted model of the stages so far, so
+you can call `predict`, `staged_predict` or `save_model` on it.
+
+`qascade.callbacks.Checkpoint(path, every=1)` is a monitor that saves the model after every
+`every` stages. It writes to a temporary file and then renames it, so the checkpoint is never
+half written. To resume, load it, turn on `warm_start` and fit again with the same data.
+
+```python
+from pathlib import Path
+
+from qascade import QNNBoostRegressor, load_model
+from qascade.callbacks import Checkpoint
+from sklearn.datasets import make_regression
+from sklearn.tree import DecisionTreeRegressor
+
+X, y = make_regression(100, n_features=3, noise=5.0, random_state=0)
+make = lambda n: QNNBoostRegressor(
+    weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=n, subsample=0.8, random_state=0
+)
+
+checkpoint = Checkpoint("run.qascade", every=2)
+
+
+def monitor(i, model, info):
+    print(info["stage"], round(info["train_loss"], 1))
+    return checkpoint(i, model, info) or info["stage"] >= 6  # stop on a condition
+
+
+make(10).fit(X, y, monitor=monitor)
+
+# Later, or after a crash: continue from the last checkpoint with the same data.
+model = load_model("run.qascade")
+model.set_params(warm_start=True, n_estimators=10)
+model.fit(X, y)
+print(model.n_estimators_, Path("run.qascade").exists())
+```
+
+A resumed fit gives exactly the same model as one uninterrupted fit: the same predictions,
+`train_score_` and `n_circuit_executions_`, with subsampling and with early stopping, as long as
+you pass the same `X`, `y` and `sample_weight` and the learner is deterministic given its seed.
+With early stopping, the model inside a monitor (and so a checkpoint) holds every stage fitted
+so far; the cut back to the best validation stage happens when `fit` ends. Resume from the
+checkpoint (the early-stopping counter is rebuilt from the saved validation scores) and the
+final model is the same. A quantum learner on a noisy backend is not deterministic, so there a
+resumed fit is only reproducible up to that noise. For circuit learners, `n_circuit_executions_`
+of a resumed fit is larger than that of one fit, because a warm start re-evaluates the earlier
+circuits on the training rows and those executions count (see "Budgets"); the predictions and
+`train_score_` are still identical.
+
+Every message that `verbose` prints is also sent, always, to the `logging` logger
+`qascade.boosting` at INFO level. Qascade only installs a `NullHandler`, so set up logging to
+see them, for example `logging.basicConfig(level=logging.INFO)`.
+
 ## Reproducibility
 
 With the built-in engine, results are deterministic given `random_state`. One entropy value is

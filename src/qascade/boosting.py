@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import logging
 import time
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -144,6 +145,19 @@ def expected_failed_checks(estimator: Any) -> dict[str, str]:
         )
         failed["check_sample_weight_equivalence_on_dense_data"] = reason
     return failed
+
+
+_logger = logging.getLogger("qascade.boosting")
+
+
+def _sum_usage(estimators: Sequence[Sequence[Any]]) -> Any:
+    usages = [
+        usage
+        for stage in estimators
+        for est in stage
+        if (usage := getattr(est, "usage_", None)) is not None
+    ]
+    return reduce(add, usages[1:], copy.deepcopy(usages[0])) if usages else None
 
 
 def _accumulate(
@@ -498,7 +512,13 @@ class _BaseQNNBoost(BaseEstimator):
     # ------------------------------------------------------------------ fit
 
     @_fit_context_typed
-    def fit(self, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> Self:
+    def fit(
+        self,
+        X: ArrayLike,
+        y: ArrayLike,
+        sample_weight: ArrayLike | None = None,
+        monitor: Callable[[int, Any, dict[str, Any]], Any] | None = None,
+    ) -> Self:
         """Fit the boosted ensemble.
 
         Parameters
@@ -511,12 +531,29 @@ class _BaseQNNBoost(BaseEstimator):
             Non-negative sample weights; ``None`` gives unit weights. They enter the initial
             prediction, the losses, the line search and (when the weak learner's ``fit``
             accepts it) every weak-learner fit.
+        monitor : callable or None, default=None
+            Called as ``monitor(i, self, info)`` after every fitted stage, where ``i`` is the
+            0-based index of the stage just fitted and ``info`` is a dict with the keys
+            ``"stage"`` (``i + 1``, the number of stages so far), ``"train_loss"``,
+            ``"validation_loss"`` (``None`` without early stopping), ``"oob_improvement"``
+            (``None`` unless ``subsample < 1``), ``"n_circuit_executions"`` (spent in ``fit``
+            calls so far) and ``"elapsed_seconds"`` (since this ``fit`` call started). A true
+            return value stops fitting after that stage. While ``monitor`` runs, ``self`` is a
+            valid fitted model of the stages so far: ``predict``, ``staged_predict``,
+            ``train_score_``, ``n_circuit_executions_``, ``usage_`` and ``save_model`` all work.
+            With early stopping, those stages are not yet cut back to the best validation
+            score; that happens when ``fit`` ends, as it does when ``monitor`` stops the fit.
+            This follows scikit-learn's ``GradientBoostingRegressor.fit(monitor=...)``, except
+            that it passes this documented dict instead of ``locals()``. Do not change the
+            model from inside ``monitor``.
 
         Returns
         -------
         self : object
             The fitted estimator.
         """
+        if monitor is not None and not callable(monitor):
+            raise TypeError(f"monitor must be None or callable, got {type(monitor).__name__}.")
         warm = bool(self.warm_start) and hasattr(self, "estimators_")
         X_arr, y_arr = validate_data(
             self,
@@ -581,9 +618,26 @@ class _BaseQNNBoost(BaseEstimator):
             self._stage_reductions = np.zeros(0)
             self._training_executions = 0
         self._fit_stages(
-            loss, template, supports_sw, has_rs, n_sub, X_tr, y_tr, sw_tr, X_va, y_va, sw_va
+            loss,
+            template,
+            supports_sw,
+            has_rs,
+            n_sub,
+            X_tr,
+            y_tr,
+            sw_tr,
+            X_va,
+            y_va,
+            sw_va,
+            monitor,
         )
         return self
+
+    def _emit(self, message: str) -> None:
+        """Send a progress message to the ``qascade.boosting`` logger and print it if verbose."""
+        _logger.info("%s", message)
+        if self.verbose > 0:
+            print(message)
 
     def _fit_stages(
         self,
@@ -598,6 +652,7 @@ class _BaseQNNBoost(BaseEstimator):
         X_va: FloatArray,
         y_va: FloatArray,
         sw_va: FloatArray,
+        monitor: Callable[[int, Any, dict[str, Any]], Any] | None = None,
     ) -> None:
         early = self.n_iter_no_change is not None
         k_out = loss.n_outputs
@@ -640,25 +695,56 @@ class _BaseQNNBoost(BaseEstimator):
 
         val_scores: list[float] = []
         best_val = np.inf
+        no_improvement = 0
         if early:
             for m in range(n_old):
                 w_m = history[m] if history is not None else np.array(weights[: m + 1])
                 raw_m = _accumulate(init, outputs_va[: m + 1], w_m, n_va)
                 val_scores.append(loss.loss(y_va, raw_m, sw_va))
-            best_val = min([loss.loss(y_va, np.tile(init, (n_va, 1)), sw_va), *val_scores])
-        no_improvement = 0
+            # Replay the early-stopping counter over the stages already fitted, so a resumed
+            # fit continues exactly where a single fit would be.
+            best_val = loss.loss(y_va, np.tile(init, (n_va, 1)), sw_va)
+            for v in val_scores:
+                no_improvement = 0 if v < best_val - self.tol else no_improvement + 1
+                best_val = min(best_val, v)
         start = time.perf_counter()
-        if self.verbose > 0:
-            print(f"{type(self).__name__}: fitting stages {n_old + 1}..{self.n_estimators}")
+        running_usage = _sum_usage(estimators)
+        self._emit(f"{type(self).__name__}: fitting stages {n_old + 1}..{self.n_estimators}")
+
+        def commit(n_keep: int, final_weights: list[FloatArray]) -> None:
+            """Make the fitted attributes describe the first ``n_keep`` stages.
+
+            The cost is linear in the number of stages (shallow list copies and small arrays);
+            no array of the size of the data is copied.
+            """
+            self.estimators_ = estimators[:n_keep]
+            self.estimator_features_ = features[:n_keep]
+            self.estimator_weights_ = np.array(final_weights[:n_keep], dtype=np.float64).reshape(
+                -1, k_out
+            )
+            self.estimator_weights_history_ = None if history is None else history[:n_keep]
+            self.n_estimators_ = n_keep
+            self.train_score_ = np.array(train_scores[:n_keep], dtype=np.float64)
+            self.validation_score_ = np.array(val_scores[:n_keep]) if early else None
+            self.oob_improvement_ = (
+                np.array(oob[:n_keep], dtype=np.float64) if self.subsample < 1.0 else None
+            )
+            self._stage_reductions = np.array(reductions[:n_keep], dtype=np.float64)
+            self._training_executions = spent_in_fit()
+            self.n_circuit_executions_ = self._training_executions
+            self.usage_ = (
+                running_usage if n_keep == len(estimators) else _sum_usage(estimators[:n_keep])
+            )
 
         for m in range(n_old, self.n_estimators):
             spent = spent_in_fit()
+            if early and no_improvement >= cast(int, self.n_iter_no_change):
+                break
             if self.max_circuit_executions is not None and spent >= self.max_circuit_executions:
-                if self.verbose > 0:
-                    print(
-                        f"Stopping before stage {m + 1}: {spent} circuit executions used, "
-                        f"budget {self.max_circuit_executions}."
-                    )
+                self._emit(
+                    f"Stopping before stage {m + 1}: {spent} circuit executions used, "
+                    f"budget {self.max_circuit_executions}."
+                )
                 break
             rng = self._stage_rng(m)
             if self.subsample < 1.0:
@@ -739,8 +825,13 @@ class _BaseQNNBoost(BaseEstimator):
             )
             oob.append(oob_before - oob_after)
 
+            for est in estimators[-1]:
+                usage = getattr(est, "usage_", None)
+                if usage is not None:
+                    running_usage = usage if running_usage is None else running_usage + usage
             stop = False
             message = ""
+            val: float | None = None
             if early:
                 val = loss.loss(y_va, raw_va, sw_va)
                 val_scores.append(val)
@@ -751,17 +842,28 @@ class _BaseQNNBoost(BaseEstimator):
                     no_improvement += 1
                 best_val = min(best_val, val)
                 stop = no_improvement >= cast(int, self.n_iter_no_change)
-            if self.verbose > 0:
-                if oob_ok:
-                    message += f"  oob improvement {oob[-1]:.4g}"
-                print(
-                    f"stage {m + 1:4d}  train loss {train_scores[-1]:.6g}{message}  "
-                    f"circuit executions {spent_in_fit()}  "
-                    f"time {time.perf_counter() - start:.2f}s"
-                )
+            if oob_ok:
+                message += f"  oob improvement {oob[-1]:.4g}"
+            elapsed = time.perf_counter() - start
+            self._emit(
+                f"stage {m + 1:4d}  train loss {train_scores[-1]:.6g}{message}  "
+                f"circuit executions {spent_in_fit()}  time {elapsed:.2f}s"
+            )
+            commit(m + 1, weights)
+            if monitor is not None:
+                info = {
+                    "stage": m + 1,
+                    "train_loss": train_scores[-1],
+                    "validation_loss": None if val is None else float(val),
+                    "oob_improvement": float(oob[-1]) if oob_ok else None,
+                    "n_circuit_executions": self._training_executions,
+                    "elapsed_seconds": elapsed,
+                }
+                if monitor(m, self, info):
+                    self._emit(f"Stopped by the monitor after stage {m + 1}.")
+                    break
             if stop:
-                if self.verbose > 0:
-                    print(f"Early stopping: no improvement for {self.n_iter_no_change} stages.")
+                self._emit(f"Early stopping: no improvement for {self.n_iter_no_change} stages.")
                 break
 
         n_keep = len(estimators)
@@ -769,26 +871,7 @@ class _BaseQNNBoost(BaseEstimator):
             n_keep = int(np.argmin(val_scores)) + 1
             if history is not None:
                 weights = list(history[n_keep - 1])
-        self.estimators_ = estimators[:n_keep]
-        self.estimator_features_ = features[:n_keep]
-        self.estimator_weights_ = np.array(weights[:n_keep], dtype=np.float64).reshape(-1, k_out)
-        self.estimator_weights_history_ = None if history is None else history[:n_keep]
-        self.n_estimators_ = n_keep
-        self.train_score_ = np.array(train_scores[:n_keep], dtype=np.float64)
-        self.validation_score_ = np.array(val_scores[:n_keep]) if early else None
-        self.oob_improvement_ = (
-            np.array(oob[:n_keep], dtype=np.float64) if self.subsample < 1.0 else None
-        )
-        self._stage_reductions = np.array(reductions[:n_keep], dtype=np.float64)
-        self._training_executions = spent_in_fit()
-        self.n_circuit_executions_ = self._training_executions
-        usages = [
-            usage
-            for stage in self.estimators_
-            for est in stage
-            if (usage := getattr(est, "usage_", None)) is not None
-        ]
-        self.usage_ = reduce(add, usages[1:], copy.deepcopy(usages[0])) if usages else None
+        commit(n_keep, weights)
 
     def _corrective_objective(
         self,
@@ -1093,7 +1176,9 @@ class QNNBoostRegressor(RegressorMixin, _BaseQNNBoost):
     random_state : int, RandomState instance or None, default=None
         Seeds subsampling, the validation split and the learners (see Notes).
     verbose : int, default=0
-        Print one progress line per stage when positive.
+        Print one progress line per stage when positive. The same messages always go to the
+        ``qascade.boosting`` logger at INFO level, whatever ``verbose`` is; Qascade installs a
+        ``NullHandler`` on the ``qascade`` logger, so configure ``logging`` to see them.
 
     Attributes
     ----------
@@ -1328,7 +1413,9 @@ class QNNBoostClassifier(ClassifierMixin, _BaseQNNBoost):
     random_state : int, RandomState instance or None, default=None
         Seeds subsampling, the validation split and the learners (see Notes).
     verbose : int, default=0
-        Print one progress line per stage when positive.
+        Print one progress line per stage when positive. The same messages always go to the
+        ``qascade.boosting`` logger at INFO level, whatever ``verbose`` is; Qascade installs a
+        ``NullHandler`` on the ``qascade`` logger, so configure ``logging`` to see them.
 
     Attributes
     ----------
