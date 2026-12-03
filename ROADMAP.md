@@ -138,6 +138,8 @@ Models:
     simulator needs each angle to be affine in one parameter.
 - **In progress. Cheaper multiclass.** One circuit read out with K observables per stage instead of K
   circuits, which needs about K times fewer circuit executions.
+  - Done: engines evaluate several observables per circuit. To do: the shared-weights learner
+    and the `multiclass="shared"` option of `QNNBoostClassifier`.
 - **Done. Losses:** quantile and Poisson.
 - **Done. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Done. Optimisers:** learning-rate schedules and gradient clipping for Adam, and
