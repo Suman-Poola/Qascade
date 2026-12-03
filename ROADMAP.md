@@ -176,13 +176,10 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
     and report identical circuit counts.
   - One CI job forces the NumPy engine.
   - `StatevectorEngine` gains a choice of `"auto"`, `"numpy"` or `"rust"`.
-- **Decide first,** and record the decision in `DECISIONS.md`: does the extension ship inside
-  `qascade` or as a separate optional package? Either way, `pip install qascade` must keep
-  working without a Rust toolchain.
-  - Inside `qascade`, the build backend moves from hatchling to maturin, and installing from
-    source on a platform without a wheel needs Rust.
-  - A separate package, installed with an extra such as `qascade[rust]`, keeps `qascade` itself
-    pure Python.
+- **Done. Packaging decided (decision 74):** the extension ships as a separate package,
+  `qascade-rust`, installed with `pip install qascade[rust]`. `qascade` stays pure Python on
+  hatchling, and `pip install qascade` keeps working without a Rust toolchain. The crate lives
+  in this repository under `rust/`.
 
 ## 0.5: other frameworks
 
