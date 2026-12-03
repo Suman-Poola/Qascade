@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `QascadeError`, `NotSupportedError` and `BudgetExceededError` are exported from `qascade`, and
+  the API reference states the deprecation policy that applies from 1.0. A test keeps the
+  reference's table of public names equal to each module's `__all__`.
 - `to_qasm3()` exports a fitted `QNNRegressor` or `CircuitRegressor` circuit as an OpenQASM 3
   program with the trained weights bound (`feature_parameter_values(X)` gives the inputs,
   `observable_` the observable).

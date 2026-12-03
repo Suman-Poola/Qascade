@@ -7,27 +7,48 @@ modules are public:
 
 | Module | Public names |
 |--------|--------------|
-| `qascade` | `CircuitRegressor`, `QNNBoostClassifier`, `QNNBoostRegressor`, `QNNRegressor`, `__version__`, `load_model`, `save_model` |
+| `qascade` | `BudgetExceededError`, `CircuitRegressor`, `NotSupportedError`, `QNNBoostClassifier`, `QNNBoostRegressor`, `QNNRegressor`, `QascadeError`, `__version__`, `load_model`, `save_model` |
 | `qascade.boosting` | `QNNBoostClassifier`, `QNNBoostRegressor`, `expected_failed_checks` |
 | `qascade.callbacks` | `Checkpoint` |
 | `qascade.learners` | `CircuitRegressor`, `QNNRegressor` |
 | `qascade.circuits` | `PairwiseProducts`, `angle_feature_map`, `build_qcnn`, `conv_block`, `get_ansatz`, `get_feature_map`, `hardware_efficient_ansatz`, `iqp_feature_map`, `pool_block`, `qcnn_ansatz`, `readout_observable`, `register_ansatz`, `register_feature_map`, `zz_feature_map` |
 | `qascade.losses` | `AbsoluteError`, `BaseLoss`, `CustomLoss`, `HuberLoss`, `LogLoss`, `MultinomialLoss`, `PoissonLoss`, `QuantileLoss`, `SquaredError`, `get_loss` |
-| `qascade.optimizers` | `SPSA`, `Adam`, `BaseOptimizer`, `OptimizerResult`, `ScipyOptimizer`, `get_optimizer` |
+| `qascade.optimizers` | `SPSA`, `Adam`, `BaseOptimizer`, `OptimizerResult`, `ScipyOptimizer`, `SequentialMinimizer`, `get_optimizer` |
 | `qascade.execution` | `CompiledCircuit`, `ExpectationEngine`, `PrimitiveEngine`, `ResourceUsage`, `StatevectorEngine`, `clear_transpile_cache`, `resolve_engine` |
 | `qascade.serialization` | `FORMAT_VERSION`, `load_model`, `save_model` |
 | `qascade.exceptions` | `BudgetExceededError`, `NotSupportedError`, `QascadeError` |
 
 Names and modules that start with an underscore are private, and so are attributes ending in
-`_` that the reference pages do not document.
+`_` that the reference pages do not document. Only names in an `__all__` are public: other names
+a module happens to import (for example `clone` in `qascade.boosting`) are not. The protocols in
+the private `qascade._typing` module only document what a parameter accepts.
 
 **Before 1.0.** The API can change in any minor release. A parameter that is removed or renamed
 keeps working for at least one minor release, with a `FutureWarning` that names the version it
 was deprecated in, the version it will be removed in, and its replacement. Version 0.2 did this
-for the boosters' QCNN parameters and for the learners' `learning_rate`; both are removed in 1.0.
+for the boosters' circuit, optimiser and backend parameters (`n_qubits`, `depth`, `conv_reps`,
+`share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`, `pass_manager`
+and `precision`, which now belong to the weak learner) and for the learners' `learning_rate`.
+They are removed when 1.0 is released, which comes after at least one release that shows their
+warnings.
 
-**From 1.0.** Qascade follows [semantic versioning](https://semver.org/). Breaking changes come
-only in a major release, and only after at least one minor release that warns about them.
+**From 1.0.** Qascade follows [semantic versioning](https://semver.org/). Patch releases fix
+bugs. Minor releases may add parameters, methods, optional features and engines, and may
+deprecate things. Major releases may remove or rename public names, or change behaviour that
+code can rely on.
+
+**Deprecation policy.** A public parameter, method or class is removed only after at least one
+minor release, and at least six months, in which using it raises a `FutureWarning` naming the
+version it was deprecated in, the version it will be removed in, and the replacement. During
+that time the old name keeps working, and passing both the old and the new name raises a
+`ValueError`. Each deprecation is listed under "Deprecated" in the changelog.
+[CONTRIBUTING.md](https://github.com/Suman-Poola/Qascade/blob/main/CONTRIBUTING.md) describes
+how to write one.
+
+**Not covered by these promises:** exact numerical results (a different floating-point order,
+a bug fix or a faster algorithm may change them in the last digits), the exact wording of
+warnings and error messages, loading saved models across versions (see below), and helpers for
+testing such as `expected_failed_checks`, which follows scikit-learn's checks.
 
 **Saved models.** `save_model` writes a zip file with `manifest.json` (the format version, the
 versions of Qascade, Qiskit, scikit-learn, NumPy and Python, the class name and the parameters)
