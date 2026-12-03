@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import doctest
 import pickle
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import numpy as np
@@ -1163,3 +1164,75 @@ def test_sequential_vs_adam_on_four_qubit_qcnn() -> None:
     )
     assert seq.loss_curve_[-1] <= seq.loss_curve_[0]
     assert seq.loss_curve_[-1] <= 1.5 * adam.loss_curve_[-1] + 0.05
+
+
+# --------------------------------------------------------------------------------------------
+# SciPy's legacy callback convention (before 1.17 for SLSQP, before 1.14 for COBYLA): the
+# callback receives the current point as an ndarray, not an OptimizeResult.
+# --------------------------------------------------------------------------------------------
+
+
+def _sphere(x: np.ndarray) -> float:
+    return float(np.sum((x - 1.0) ** 2))
+
+
+def _sphere_vg(x: np.ndarray) -> tuple[float, np.ndarray]:
+    return _sphere(x), 2.0 * (x - 1.0)
+
+
+def _legacy_scipy(script: list[tuple[np.ndarray, bool]]) -> Any:
+    """Fake ``scipy.optimize.minimize`` that calls the callback with ndarrays.
+
+    Each ``(point, evaluate)`` entry evaluates the objective at ``point`` first when ``evaluate``
+    is true, then calls the callback with the point.
+    """
+
+    def fake_minimize(fun, x0, *, jac=False, method, tol, options, callback):
+        for point, evaluate in script:
+            if evaluate:
+                fun(np.copy(point))
+            callback(np.copy(point))
+        return SimpleNamespace(x=np.copy(script[-1][0]), fun=0.0, success=True, message="")
+
+    return fake_minimize
+
+
+_POINTS = [np.array([0.5, 0.0]), np.array([0.7, 0.2]), np.array([0.9, 0.4])]
+
+
+@pytest.mark.parametrize("method", ["COBYLA", "SLSQP"])
+def test_legacy_callback_uses_recorded_values(monkeypatch, method):
+    """An ndarray callback gets its value from the evaluation at the same point (no extra call)."""
+    script = [(point, True) for point in _POINTS]
+    monkeypatch.setattr(optimizers, "_scipy_minimize", _legacy_scipy(script))
+    value_and_gradient = _sphere_vg if method == "SLSQP" else None
+    res = ScipyOptimizer(method=method).minimize(
+        _sphere, np.zeros(2), value_and_gradient=value_and_gradient
+    )
+    assert res.history == [_sphere(point) for point in _POINTS]
+    assert res.n_iter == len(_POINTS)
+    if value_and_gradient is None:
+        assert res.n_function_evaluations == len(_POINTS)
+    else:
+        assert res.n_gradient_evaluations == len(_POINTS)
+        assert res.n_function_evaluations == 0
+
+
+def test_legacy_callback_evaluates_unknown_point_once(monkeypatch):
+    """A point that was never evaluated is evaluated once, and that evaluation is counted."""
+    script = [(point, False) for point in _POINTS]
+    monkeypatch.setattr(optimizers, "_scipy_minimize", _legacy_scipy(script))
+    res = ScipyOptimizer(method="COBYLA").minimize(_sphere, np.zeros(2))
+    assert res.history == [_sphere(point) for point in _POINTS]
+    assert res.n_function_evaluations == len(_POINTS)
+
+
+def test_legacy_callback_record_keeps_only_recent_points(monkeypatch):
+    """The record holds the last 8 evaluations; an older point is evaluated again."""
+    first = np.array([0.1, 0.1])
+    rest = [np.array([0.2 + 0.01 * k, 0.3]) for k in range(8)]
+    script = [(point, True) for point in [first, *rest]] + [(first, False)]
+    monkeypatch.setattr(optimizers, "_scipy_minimize", _legacy_scipy(script))
+    res = ScipyOptimizer(method="COBYLA").minimize(_sphere, np.zeros(2))
+    assert res.history == [_sphere(point) for point, _ in script]
+    assert res.n_function_evaluations == len(script)  # nine recorded, one re-evaluated

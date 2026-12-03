@@ -48,6 +48,17 @@ mkdocs build --strict           # what CI runs; warnings are errors
 
 `pre-commit run --all-files` runs the lint, format and type checks together.
 
+## Continuous integration
+
+Every push to `main` and every pull request runs the lint, test, docs and build jobs. Two more
+jobs cover the edges of the supported versions. The **lowest direct dependencies** job installs
+each direct dependency at the minimum version in `pyproject.toml` and runs the tests, so a floor
+that no longer works is caught. To reproduce it locally, run
+`uv pip install --resolution lowest-direct -e ".[test]"` in a fresh environment.
+The **nightly** workflow (04:00 UTC) runs the tests on Python 3.14 with pre-release dependencies
+and checks the links in the Markdown files. A nightly failure usually means an upstream change;
+if it persists, open an issue.
+
 ## Benchmarks
 
 Changes that affect performance should show their effect. Run the quick benchmark before and

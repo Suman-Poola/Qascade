@@ -1047,8 +1047,13 @@ class MultinomialLoss(BaseLoss):
     def per_sample_loss(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
         labels = self._labels(y)
         f = _as_raw(raw, labels.size, self.n_outputs)
-        lse = np.asarray(logsumexp(f, axis=1), dtype=np.float64)
-        return lse - f[np.arange(labels.size), labels]
+        rows = np.arange(labels.size)
+        # log(1 + sum_{k != y} exp(f_k - f_y)), written so that a large margin does not cancel
+        # to exactly 0 (logsumexp(f) - f_y rounds to 0 for margins above about 37).
+        margins = f - f[rows, labels][:, None]
+        margins[rows, labels] = -np.inf
+        others = np.asarray(logsumexp(margins, axis=1), dtype=np.float64)
+        return np.asarray(np.logaddexp(0.0, others), dtype=np.float64)
 
     def gradient(self, y: ArrayLike, raw: ArrayLike) -> FloatArray:  # noqa: D102
         labels = self._labels(y)

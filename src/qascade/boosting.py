@@ -656,8 +656,9 @@ class _BaseQNNBoost(BaseEstimator):
             X_va, y_va, sw_va = X_arr[val_idx], y_enc[val_idx], sw[val_idx]
         if not sw_tr.sum() > 0 or (early and not sw_va.sum() > 0):
             raise ValueError(
-                "The training or validation part of the data has zero total sample weight; "
-                "use larger sample weights, more data or a different validation_fraction "
+                "The training or validation part of the data has zero total sample weight "
+                "(at least one non-zero weight is needed); use larger sample weights, more "
+                "data or a different validation_fraction "
                 "(or a different validation set)."
             )
 

@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The minimum SciPy version is 1.14 (was 1.11), the first with COBYQA. The SciPy optimiser
+  wrapper also handles SciPy's older callback convention (SLSQP before 1.17, COBYLA before
+  1.14), which passes only the current point. A CI job now tests the lowest declared versions
+  of every direct dependency.
 - The boosters set their fitted attributes after every stage, so a fit that fails part way
   keeps the stages completed before the failure.
 - A `warm_start` fit with early stopping continues the no-improvement count from the stored
@@ -115,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The multinomial loss per sample no longer rounds to exactly 0 for margins above about 37.
 - A booster's `attach()` (and `load_model(..., estimator=...)`) also attaches the
   `weak_learner` template, so a `warm_start` fit after loading no longer fails when the
   learner uses `precision`.

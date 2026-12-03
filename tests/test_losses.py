@@ -7,6 +7,7 @@ import doctest
 
 import numpy as np
 import pytest
+from packaging.version import Version
 from scipy.optimize import minimize_scalar
 
 import qascade.losses as losses_mod
@@ -383,6 +384,10 @@ def test_weighted_equals_replicated(loss, seed):
     assert f_w == pytest.approx(f_r, rel=1e-8, abs=1e-12)
 
 
+@pytest.mark.skipif(
+    Version(np.__version__) < Version("2.1.3"),
+    reason="np.quantile(weights=) gives a different zero-weight answer before numpy 2.1.3",
+)
 def test_weighted_quantile_matches_numpy():
     rng = np.random.default_rng(6)
     for _ in range(20):
@@ -396,6 +401,10 @@ def test_weighted_quantile_matches_numpy():
             assert _weighted_quantile(v, w, q) == ref_w
 
 
+@pytest.mark.skipif(
+    Version(np.__version__) < Version("2.0.0"),
+    reason="np.quantile(weights=) was added in numpy 2.0",
+)
 def test_huber_delta_is_weighted_alpha_quantile():
     rng = np.random.default_rng(7)
     y = rng.normal(size=30)

@@ -210,8 +210,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
 Not tied to a release:
 
 - **CI:**
-  - in progress: a nightly run, a job with the lowest supported dependency versions, link
-    checking, and actions pinned to commit SHAs;
+  - done: a nightly run, a job with the lowest supported dependency versions, link checking,
+    and actions pinned to commit SHAs;
   - coverage upload with a badge (needs a Codecov account).
 - **Done. Tests:** cover the remaining error paths in `boosting.py` (now 99% covered), and use
   the declared `slow` marker (the documentation examples use it).

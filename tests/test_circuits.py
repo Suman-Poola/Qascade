@@ -8,6 +8,8 @@ from typing import Any
 
 import numpy as np
 import pytest
+import qiskit
+from packaging.version import Version
 from qiskit.circuit import Parameter, ParameterVector, QuantumCircuit
 from qiskit.circuit.library import SwapGate
 from qiskit.quantum_info import Operator, Pauli, SparsePauliOp, Statevector, partial_trace
@@ -32,6 +34,13 @@ from qascade.circuits import (
 # ------------------------------------------------------------------------------------------
 # helpers: an instruction-level parser that is independent of the implementation
 # ------------------------------------------------------------------------------------------
+
+
+# Pauli.evolve can apply u gates from qiskit 2.3 on (2.2.3 raises QiskitError).
+needs_pauli_evolve_u = pytest.mark.skipif(
+    Version(qiskit.__version__) < Version("2.3.0"),
+    reason="Pauli.evolve cannot apply u gates before qiskit 2.3",
+)
 
 
 def _ops(circuit: QuantumCircuit) -> list[tuple[str, tuple[int, ...], Any]]:
@@ -264,6 +273,7 @@ def test_conv_block_generic_is_entangling_not_identity() -> None:
     assert reduced.purity().real < 1 - 1e-3  # entangled
 
 
+@needs_pauli_evolve_u
 def test_pool_block_zero_weights_maps_sink_z_to_source_z() -> None:
     qc = pool_block(QuantumCircuit(2), [0.0, 0.0], 0, 1)
     # Heisenberg picture: U^dagger Z_sink U = Z_source
@@ -597,6 +607,7 @@ def test_every_pooling_parameter_affects_readout(n: int, shared: bool) -> None:
 
 @pytest.mark.parametrize(("n", "depth"), [(2, None), (3, None), (4, None), (5, None), (6, 1),
                                           (7, 2), (8, None)])  # fmt: skip
+@needs_pauli_evolve_u
 def test_zero_weights_give_mean_cosine(n: int, depth: int | None) -> None:
     """With zero weights the readout is the mean of cos(angle) on k input qubits."""
     rng = np.random.default_rng(n)

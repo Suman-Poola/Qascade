@@ -969,6 +969,29 @@ def _canonical_method(method: object) -> str:
     return _SCIPY_METHODS[key]
 
 
+class _RecentValues:
+    """Values of the last few objective evaluations, keyed by the exact bytes of the point."""
+
+    _CAPACITY = 8
+
+    def __init__(self) -> None:
+        self._values: dict[bytes, float] = {}
+
+    @staticmethod
+    def _key(point: ArrayLike) -> bytes:
+        return np.ascontiguousarray(point, dtype=np.float64).tobytes()
+
+    def add(self, point: ArrayLike, value: float) -> None:
+        key = self._key(point)
+        self._values.pop(key, None)
+        self._values[key] = value
+        while len(self._values) > self._CAPACITY:
+            del self._values[next(iter(self._values))]
+
+    def get(self, point: ArrayLike) -> float | None:
+        return self._values.get(self._key(point))
+
+
 class ScipyOptimizer(BaseOptimizer):
     """Wrapper around :func:`scipy.optimize.minimize`.
 
@@ -1044,35 +1067,66 @@ class ScipyOptimizer(BaseOptimizer):
         options["maxiter"] = int(self.max_iter)
         history: list[float] = []
         stopped = False
+        latest: list[tuple[FloatArray, float]] = []
+        recent = _RecentValues()
+
+        def recorded_value(point: FloatArray) -> float:
+            value = objective.value(point)
+            recent.add(point, value)
+            return value
+
+        def recorded_value_and_gradient(point: FloatArray) -> tuple[float, FloatArray]:
+            value, gradient = objective.value_and_gradient(point)
+            recent.add(point, value)
+            return value, gradient
 
         def scipy_callback(intermediate_result: Any) -> None:
             nonlocal stopped
-            value = float(intermediate_result.fun)
+            if hasattr(intermediate_result, "fun"):
+                # SciPy passes an OptimizeResult to this callback for the method in use.
+                value = float(intermediate_result.fun)
+                current = np.asarray(intermediate_result.x, dtype=np.float64)
+            else:
+                # Older SciPy passes only the current point. Use the value of the most recent
+                # evaluation at that point, and evaluate once only when it is not known.
+                current = np.asarray(intermediate_result, dtype=np.float64)
+                known = recent.get(current)
+                value = objective.value(current) if known is None else known
             history.append(value)
-            current = np.asarray(intermediate_result.x, dtype=np.float64)
+            latest.append((current, value))
             if _notify(callback, len(history), current, value):
                 stopped = True
                 raise StopIteration
 
         tol = None if self.tol is None else float(self.tol)
-        if method in _GRADIENT_METHODS and objective.has_gradient:
-            result = _scipy_minimize(
-                objective.value_and_gradient,
-                x,
-                jac=True,
-                method=method,
-                tol=tol,
-                options=options,
-                callback=scipy_callback,
-            )
-        else:
-            result = _scipy_minimize(
-                objective.value,
-                x,
-                method=method,
-                tol=tol,
-                options=options,
-                callback=scipy_callback,
+        try:
+            if method in _GRADIENT_METHODS and objective.has_gradient:
+                result = _scipy_minimize(
+                    recorded_value_and_gradient,
+                    x,
+                    jac=True,
+                    method=method,
+                    tol=tol,
+                    options=options,
+                    callback=scipy_callback,
+                )
+            else:
+                result = _scipy_minimize(
+                    recorded_value,
+                    x,
+                    method=method,
+                    tol=tol,
+                    options=options,
+                    callback=scipy_callback,
+                )
+        except StopIteration:
+            # Before SciPy 1.17 some methods (COBYLA, SLSQP) re-raise the callback's StopIteration
+            # instead of returning; the last point seen is the result.
+            if not stopped:
+                raise
+            point, value = latest[-1]
+            return _Outcome(
+                point.copy(), value, len(history), False, history, "Stopped by the callback."
             )
         converged = bool(result.success) and not stopped
         message = "Stopped by the callback." if stopped else str(result.message)

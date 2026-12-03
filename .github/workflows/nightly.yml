@@ -1,0 +1,57 @@
+name: Nightly
+
+# Runs daily to catch upstream breakage early: the test suite against the newest pre-release
+# dependencies, and a check of the Markdown links. Failures show as a red run; nothing else
+# (issues, notifications) is created.
+
+on:
+  schedule:
+    - cron: "0 4 * * *"  # 04:00 UTC every day
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prerelease-tests:
+    name: test (pre-release dependencies, py3.14)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          # Newest Python in the CI test matrix.
+          python-version: "3.14"
+      - name: Install with pre-release dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test]"
+          pip install --pre --upgrade numpy scipy scikit-learn joblib qiskit qiskit-aer qiskit-ibm-runtime
+          pip freeze
+      - name: Test
+        run: pytest -n auto -q
+
+  links:
+    name: check links (Markdown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8  # v2.9.0
+        env:
+          # Lets lychee call the GitHub API for github.com links without hitting rate limits.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          fail: true
+          args: >-
+            --no-progress --verbose --max-retries 3 --retry-wait-time 10 --timeout 30
+            --exclude '^https?://localhost' --exclude '^https?://127\.0\.0\.1'
+            README.md CHANGELOG.md CONTRIBUTING.md ROADMAP.md 'docs/**/*.md'
