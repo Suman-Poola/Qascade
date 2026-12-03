@@ -112,15 +112,15 @@ Hardware:
   checkpoints. Progress messages also go to the `logging` module.
 - **Done. Checkpoint and resume.** `qascade.callbacks.Checkpoint` saves after each stage, and a
   resumed fit gives the same model as an uninterrupted one.
-- **Batching and sessions.** Expose `max_batch_size` (PUB chunking) on learners and boosters,
+- **In progress. Batching and sessions.** Expose `max_batch_size` (PUB chunking) on learners and boosters,
   and document IBM Runtime sessions and batch mode.
 - **A hard budget.** Stop inside a stage once `max_circuit_executions` is reached, not only
   before a stage starts.
 - **Done. End-to-end tests** of learners and boosters on Aer noise models, fake IBM backends
   and IBM Runtime local mode. Before, these backends were tested at engine level only.
-- **Profile the Estimator-primitive path.** Its parameter-shift gradients cost two circuits per
+- **In progress. Profile the Estimator-primitive path.** Its parameter-shift gradients cost two circuits per
   rotation per sample.
-- **Transpile once per fit.** Reuse the compiled and transpiled circuit across boosting stages.
+- **In progress. Transpile once per fit.** Reuse the compiled and transpiled circuit across boosting stages.
   On the simulator, compiling is only 1–7% of a fit, but transpiling for a device repeats for
   every stage.
 
@@ -128,17 +128,18 @@ Models:
 
 - **More circuits.** Data re-uploading (encoding repeated between trainable layers), ZZ and IQP
   feature maps, and a hardware-efficient ansatz.
-  - Done: the hardware-efficient ansatz, re-uploading and the registry. ZZ and IQP maps are
-    still to do.
+  - Done: the hardware-efficient ansatz, re-uploading and the registry. In progress: ZZ and
+    IQP maps.
   - Each is registered by name, so users can add their own.
   - Products of features, as in ZZ maps, are computed before the circuit, because the built-in
     simulator needs each angle to be affine in one parameter.
 - **Cheaper multiclass.** One circuit read out with K observables per stage instead of K
   circuits, which needs about K times fewer circuit executions.
-- **Losses:** quantile and Poisson.
-- **Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
+- **In progress. Losses:** quantile and Poisson.
+- **In progress. Classifier options:** `class_weight`, and a user-supplied validation set for early stopping.
 - **Optimisers:** learning-rate schedules, gradient clipping, and Rotosolve-style sequential
-  minimisation, which needs no learning rate. Done: schedules and clipping for Adam.
+  minimisation, which needs no learning rate. Done: schedules and clipping for Adam. In
+  progress: sequential minimisation.
 
 ## 0.4: a Rust engine
 
