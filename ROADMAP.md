@@ -19,7 +19,7 @@ lists them.
 |-----------|--------|
 | 0.1.0: finish the first release | Code done. Documentation hosting, the DOI and the repository details are still to do. |
 | 0.2: API clean-up and a faster NumPy engine | Done. |
-| 0.3: hardware runs and more models | In progress. |
+| 0.3: hardware runs and more models | Done. |
 | 0.4, 0.5 and 1.0 | Not started. |
 | Project infrastructure | In progress. |
 
