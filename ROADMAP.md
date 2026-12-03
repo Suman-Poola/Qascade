@@ -192,7 +192,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
   - The flat circuit format designed for the Rust engine could serve as a framework-neutral
     format.
 - **PennyLane and Cirq circuits in `CircuitRegressor`.**
-- **OpenQASM 3 export** of a fitted learner's circuit.
+- **Done. OpenQASM 3 export** of a fitted learner's circuit: `to_qasm3()`, with
+  `feature_parameter_values(X)` for the inputs and `observable_` for the observable.
 
 ## 1.0: freeze
 
