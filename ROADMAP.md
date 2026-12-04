@@ -20,7 +20,7 @@ lists them.
 | 0.1.0: finish the first release | Code done. Documentation hosting, the DOI and the repository details are still to do. |
 | 0.2: API clean-up and a faster NumPy engine | Done. |
 | 0.3: hardware runs and more models | Done. |
-| 0.4: a Rust engine | In progress: the engine is merged; wheels, release workflow and the first PyPI release are next. |
+| 0.4: a Rust engine | In progress: the engine, CI and the wheel and release workflow are merged; the first PyPI release of `qascade-rust` waits for the maintainer. |
 | 0.5: other frameworks | Done. |
 | 1.0: freeze | In progress: API review and documentation. |
 | Project infrastructure | In progress. |
@@ -179,6 +179,9 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
     should take a few minutes.
 - **Next: kernel tuning** (SIMD, a structure-of-arrays layout, re-tuning the collapse
   threshold for Rust).
+- **Done (decisions 85-86): CI and release workflow.** A Rust CI job (Linux and Windows) and
+  `rust-wheels.yml`, which publishes on `rust-v*` tags. The first release needs a trusted
+  publisher for `qascade-rust` on PyPI and the maintainer's approval.
 - **Tooling.** PyO3 and rust-numpy bindings, built with maturin. CI builds wheels for Linux
   (x86_64, aarch64), macOS (arm64) and Windows (x86_64). One stable-ABI (abi3) wheel per
   platform covers Python 3.11–3.14.
