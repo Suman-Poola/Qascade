@@ -48,6 +48,27 @@ mkdocs build --strict           # what CI runs; warnings are errors
 
 `pre-commit run --all-files` runs the lint, format and type checks together.
 
+## Rust engine
+
+The optional `qascade-rust` package in `rust/` needs a stable Rust toolchain (1.85 or later;
+install it with [rustup](https://rustup.rs), and on Windows the MSVC toolchain). Build and install
+it into your environment with [maturin](https://www.maturin.rs), then run the Rust and Python tests:
+
+```bash
+pip install maturin
+maturin develop --release -m rust/Cargo.toml   # build and install qascade_rust
+pytest tests/test_execution_rust.py             # Python tests of the Rust backend
+QASCADE_STATEVECTOR_BACKEND=numpy pytest        # the suite with the NumPy engine forced
+
+cd rust
+cargo fmt --check                               # formatting
+cargo clippy --all-targets -- -D warnings       # lint
+cargo test                                      # unit tests of the engine
+```
+
+CI runs the same checks in the **Rust engine** job, and the **Rust wheels** workflow builds the
+wheels (see `rust/README.md` for releasing them).
+
 ## Continuous integration
 
 Every push to `main` and every pull request runs the lint, test, docs and build jobs. Two more

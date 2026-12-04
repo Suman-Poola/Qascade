@@ -1,0 +1,141 @@
+name: Rust wheels
+
+# Builds, tests and publishes the abi3 wheels of the optional package qascade-rust (rust/).
+# It is separate from release.yml: tags "rust-v*" release qascade-rust, tags "v*" release qascade.
+# GitHub tag filters are globs matched against the whole tag name, so "v*" does not match
+# "rust-v0.1.0" and "rust-v*" does not match "v0.4.0".
+#
+# Publishing uses PyPI Trusted Publishing (OIDC). No API tokens are stored.
+# One-time setup (maintainer):
+#   - On pypi.org, add a (pending) trusted publisher for project "qascade-rust":
+#     owner Suman-Poola, repository Qascade, workflow rust-wheels.yml, environment "pypi-rust".
+#   - In GitHub, create the environment "pypi-rust" with a required reviewer (see publish).
+
+on:
+  push:
+    tags: ["rust-v*"]
+    branches: [main]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-wheels.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-wheels.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-wheels-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  wheels:
+    name: wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x86_64, os: ubuntu-latest, target: x86_64, manylinux: auto}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64, manylinux: auto}
+          - {name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, manylinux: ""}
+          - {name: windows-x86_64, os: windows-latest, target: x64, manylinux: ""}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build the abi3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist -m rust/Cargo.toml
+      - name: Install the wheel and Qascade
+        run: |
+          python -m pip install --upgrade pip
+          pip install dist/*.whl
+          pip install -e ".[test]"
+      - name: Check that Rust is the automatic backend
+        run: python -c "from qascade.execution import StatevectorEngine; b = StatevectorEngine().resolved_backend; assert b == 'rust', b"
+      - name: Test the wheel
+        run: pytest -q tests/test_execution_rust.py tests/test_learners.py::test_fits_1d_regression_better_than_mean
+      - name: Upload wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: wheels-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        with:
+          command: sdist
+          args: --out dist -m rust/Cargo.toml
+      - name: Upload sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    # Only for a pushed rust-v* tag: never for branches, pull requests or manual runs.
+    needs: [wheels, sdist]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'rust-v')
+    runs-on: ubuntu-latest
+    # !!! IMPORTANT !!!
+    # Configure the GitHub environment "pypi-rust" (Settings > Environments) with a REQUIRED
+    # REVIEWER so that publishing waits for manual approval. A PyPI version can never be reused.
+    environment:
+      name: pypi-rust
+      url: https://pypi.org/p/qascade-rust
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check that the tag matches the version in rust/Cargo.toml
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          with open("rust/Cargo.toml", "rb") as fh:
+              version = tomllib.load(fh)["package"]["version"]
+          tag = os.environ["REF_NAME"]
+          if tag != f"rust-v{version}":
+              sys.exit(f"Tag {tag!r} does not match rust/Cargo.toml version {version!r}.")
+          print(f"tag {tag} matches version {version}")
+          PY
+      - name: Download wheels and sdist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist/
+      - name: List files to publish
+        run: ls -l dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1

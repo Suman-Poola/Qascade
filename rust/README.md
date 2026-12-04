@@ -49,6 +49,23 @@ maturin develop --release     # builds and installs into the active environment
 cargo test                    # unit tests of the engine
 ```
 
+## Release process (maintainer)
+
+`qascade-rust` is versioned separately from Qascade, and is released by the workflow
+`.github/workflows/rust-wheels.yml` through PyPI Trusted Publishing (no tokens).
+
+1. One-time: on pypi.org add a (pending) trusted publisher for the project `qascade-rust`
+   (owner `Suman-Poola`, repository `Qascade`, workflow `rust-wheels.yml`, environment
+   `pypi-rust`), and create the GitHub environment `pypi-rust` with a required reviewer.
+2. Bump `version` in `rust/Cargo.toml` and merge it.
+3. Tag the commit `rust-vX.Y.Z` (for example `rust-v0.1.0`) and push the tag. The tag must equal
+   the Cargo version, or the publish job fails.
+4. The workflow builds abi3 wheels (Linux x86_64 and aarch64, macOS arm64, Windows x86_64) and an
+   sdist, tests every wheel against Qascade, and publishes after the reviewer approves.
+
+Pull requests and pushes to `main` that touch `rust/` build and test the wheels but never publish.
+Tags `v*` release Qascade itself (`release.yml`) and do not trigger this workflow.
+
 ## License
 
 Apache-2.0, as Qascade.

@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`"rust"` raises an `ImportError` naming `pip install qascade[rust]` when it is missing), and the
   environment variable `QASCADE_STATEVECTOR_BACKEND` replaces `"auto"`. Results agree with NumPy to
   about 1e-12 and circuit counts are unchanged.
+- CI for the Rust engine: a `Rust engine` job (`cargo fmt`, `clippy`, `cargo test`, the whole suite
+  with Rust active, then the engine and learner tests with NumPy forced; Linux and Windows) and a
+  `Rust wheels` workflow that builds and tests abi3 wheels for Linux (x86_64, aarch64), macOS
+  (arm64) and Windows, plus an sdist, and publishes them on `rust-v*` tags through Trusted
+  Publishing.
 - `StatevectorEngine(num_threads=...)` sets the number of Rust threads over samples (default: all
   cores); results are bit-identical for every thread count. `compile(...).backend` and
   `repr(engine)` show the backend in use.

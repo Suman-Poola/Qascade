@@ -66,6 +66,53 @@ jobs:
           path: coverage.xml
           if-no-files-found: error
 
+  rust:
+    name: test (Rust engine, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Rust toolchain (preinstalled on the runner image)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          cargo --version
+      - name: Cargo fmt
+        working-directory: rust
+        run: cargo fmt --check
+      - name: Cargo clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Cargo test
+        working-directory: rust
+        run: cargo test
+      - name: Install the extension and Qascade
+        run: |
+          python -m pip install --upgrade pip
+          pip install ./rust
+          pip install -e ".[test]"
+      - name: Check that Rust is the automatic backend
+        run: python -c "from qascade.execution import StatevectorEngine; b = StatevectorEngine().resolved_backend; assert b == 'rust', b"
+      - name: Test the whole suite with Rust active
+        run: pytest -n auto -q
+      - name: Test with NumPy forced
+        env:
+          QASCADE_STATEVECTOR_BACKEND: numpy
+        run: pytest -n auto -q tests/test_execution_statevector.py tests/test_learners.py tests/test_execution_rust.py
+
   frameworks:
     name: test (PennyLane and Cirq)
     runs-on: ubuntu-latest
