@@ -634,7 +634,9 @@ program, with the trained weights bound and the feature parameters left as `inpu
 declarations. The inputs are the values from `feature_parameter_values(X)`, which are the angles
 after Qascade's input scaling (and after the derived-feature transform of the `"zz"` and `"iqp"`
 maps), not raw features. The observable is `observable_`. The affine readout `a * <O> + b` is not
-in the program, so apply it yourself, or use `predict`.
+in the program, so apply it yourself, or use `predict`. Exporting needs nothing extra; loading the
+program back into Qiskit with `qasm3.loads`, as below, needs Qiskit's OpenQASM 3 importer
+(`pip install qiskit-qasm3-import`).
 
 ```python
 from qiskit import qasm3
