@@ -44,6 +44,7 @@ dependencies = [
 
 [project.optional-dependencies]
 aer = ["qiskit-aer>=0.17"]
+rust = ["qascade-rust>=0.1"]
 ibm = ["qiskit-ibm-runtime>=0.40"]
 pennylane = ["pennylane>=0.40"]
 cirq = ["cirq-core>=1.4"]

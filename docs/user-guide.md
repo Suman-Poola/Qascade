@@ -425,6 +425,35 @@ while developing, and the circuit-execution count to plan hardware runs. Circuit
 that are not Pauli rotations need the `"spsa"` optimiser, and Qascade says so in its error
 message.
 
+### The Rust backend
+
+The built-in `StatevectorEngine` has two backends: the NumPy reference and, when the optional
+package `qascade-rust` is installed (`pip install "qascade[rust]"`), a Rust one that runs the
+forward pass, the observables and the adjoint gradients several times faster on one core and
+spreads samples over all cores. Both give the same expectation values, gradients and circuit
+counts, to about 1e-12.
+
+```python
+from qascade import QNNRegressor
+from qascade.execution import StatevectorEngine
+
+engine = StatevectorEngine(backend="auto", num_threads=2)
+print(engine)  # shows whether Rust or NumPy is in use
+learner = QNNRegressor(n_qubits=2, max_iter=2, estimator=engine)
+```
+
+- `backend="auto"` (the default) uses Rust when it is installed and its interface version
+  matches, and NumPy otherwise. `"numpy"` always uses NumPy. `"rust"` raises an `ImportError`
+  that names `pip install qascade[rust]` when the extension is missing.
+- The environment variable `QASCADE_STATEVECTOR_BACKEND` (`auto`, `numpy` or `rust`) replaces
+  `"auto"`; an explicit `backend="numpy"` or `"rust"` is never overridden. Set it to `numpy` to
+  force the reference engine, for example in a test run.
+- `num_threads` is the number of threads Rust uses over samples; `None` uses all cores. Results
+  do not depend on it, because rows are summed in a fixed order. The boosters' `n_jobs` runs
+  several learners at once, and each starts its own Rust threads, so with `n_jobs > 1` set
+  `num_threads` to about the number of cores divided by `n_jobs`.
+- `compile(...).backend` tells which backend a compiled circuit uses.
+
 ### Sessions and batch mode
 
 IBM Runtime groups jobs in two ways, and the choice depends on whether the jobs depend on each

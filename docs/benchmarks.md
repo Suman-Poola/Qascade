@@ -39,6 +39,7 @@ python benchmarks/run.py --repeats 10 --output benchmarks.json
 | `--quick` | Only 4 and 6 qubits, and 3 repeats unless `--repeats` is given. |
 | `--repeats N` | Timed repeats per measurement (default 5). |
 | `--output PATH` | Also write the results and environment as JSON. |
+| `--backend NAME` | Engines to time: `numpy` (default), `rust` (one thread), `rust-all` (every core) or `all`, which prints each time and the speed-up over NumPy. Rust needs `qascade-rust`. |
 
 A Markdown table of the results is always printed to standard output.
 

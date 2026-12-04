@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "qascade-rust"
+dynamic = ["version"]
+description = "Rust statevector engine for Qascade (gradient boosting of small quantum circuits)."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Suman Poola", email = "spoola@imsa.edu" }]
+dependencies = ["numpy>=1.26"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://github.com/Suman-Poola/Qascade"
+Repository = "https://github.com/Suman-Poola/Qascade"
+
+[tool.maturin]
+module-name = "qascade_rust"

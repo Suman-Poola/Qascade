@@ -36,3 +36,6 @@ Thumbs.db
 # Saved models and scratch output
 *.qascade
 /scratch/
+
+# Rust extension
+rust/target/

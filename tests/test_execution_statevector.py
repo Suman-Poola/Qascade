@@ -699,9 +699,9 @@ def test_compile_input_errors():
 
 
 def test_engine_options():
-    engine = StatevectorEngine(max_qubits=5, max_batch_size=8)
+    engine = StatevectorEngine(max_qubits=5, max_batch_size=8, backend="numpy")
     assert engine.exact is True
-    assert repr(engine) == "StatevectorEngine(max_qubits=5, max_batch_size=8)"
+    assert repr(engine) == "StatevectorEngine(max_qubits=5, max_batch_size=8, backend='numpy')"
     with pytest.raises(ValueError, match="max_qubits"):
         StatevectorEngine(max_qubits=0)
     with pytest.raises(TypeError, match="max_batch_size"):

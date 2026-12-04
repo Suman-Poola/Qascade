@@ -19,6 +19,13 @@ from qascade.execution._analysis import (
     count_measurement_bases,
 )
 from qascade.execution._base import CompiledCircuit, ExpectationEngine, _positive_int
+from qascade.execution._rust import (
+    check_backend,
+    check_num_threads,
+    load_rust,
+    resolve_backend,
+    rust_problem,
+)
 
 __all__ = ["StatevectorCompiledCircuit", "StatevectorEngine"]
 
@@ -247,6 +254,45 @@ class _RotationStep:
 _Step = _TensorStep | _DenseStep | _MonomialStep | _RotationStep
 
 
+def _rust_perm(perm: NDArray[np.intp] | None) -> NDArray[np.int64] | None:
+    return None if perm is None else np.ascontiguousarray(perm, dtype=np.int64)
+
+
+def _rust_right(
+    right: _RightMultiply | tuple[NDArray[np.intp] | None, _Complex],
+) -> tuple[Any, ...]:
+    """Return a right-multiplication in the layout of ``qascade_rust.Program``."""
+    if isinstance(right, tuple):  # a monomial step's (source, phase)
+        return ("gather", _rust_perm(right[0]), np.ascontiguousarray(right[1]))
+    if right.matrix is not None:
+        return ("matrix", np.ascontiguousarray(right.matrix))
+    assert right.phase is not None
+    return ("gather", _rust_perm(right.perm), np.ascontiguousarray(right.phase))
+
+
+def _rust_step(step: _Step) -> tuple[Any, ...]:
+    """Return a compiled step in the layout of ``qascade_rust.Program``."""
+    if isinstance(step, _RotationStep):
+        return (
+            "rotation",
+            int(step.column),
+            float(step.slope),
+            float(step.offset),
+            np.ascontiguousarray(step.factor),
+            _rust_perm(step.perm),
+        )
+    if isinstance(step, (_DenseStep, _MonomialStep)):
+        return ("fixed", _rust_right(step.forward), _rust_right(step.backward))
+    if isinstance(step, _TensorStep):
+        return (
+            "tensor",
+            np.asarray(step.qubits, dtype=np.int64),
+            np.ascontiguousarray(step.matrix),
+            np.ascontiguousarray(step.matrix.conj().T),
+        )
+    raise TypeError(f"unexpected step {type(step).__name__}")  # pragma: no cover
+
+
 def _fuse(steps: list[_Step], dim: int) -> list[_Step]:
     """Merge each run of consecutive fixed gates into one dense matrix."""
     fused: list[_Step] = []
@@ -334,6 +380,8 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         *,
         max_qubits: int,
         max_batch_size: int | None,
+        backend: str = "numpy",
+        num_threads: int | None = None,
     ) -> None:
         analysis = analyze_circuit(circuit, parameters)
         n_qubits = analysis.num_qubits
@@ -390,6 +438,54 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         self._steps = steps[first:]
         self._operators = [o.to_matrix(sparse=True).tocsr() for o in checked]
         self._operator = self._operators[0]
+        if backend not in ("numpy", "rust"):
+            raise ValueError(f"backend must be 'numpy' or 'rust' here; got {backend!r}.")
+        self._backend = backend
+        self._num_threads = num_threads
+        self._program: Any = self._make_program() if backend == "rust" else None
+
+    @property
+    def backend(self) -> str:
+        """The simulation backend of this compiled circuit: ``"numpy"`` or ``"rust"``."""
+        return self._backend
+
+    def _make_program(self) -> Any:
+        """Hand the compiled steps and observables to the Rust extension."""
+        observables = [
+            (
+                np.asarray(op.indptr, dtype=np.int64),
+                np.asarray(op.indices, dtype=np.int64),
+                np.asarray(op.data, dtype=np.complex128),
+            )
+            for op in self._operators
+        ]
+        return load_rust().Program(
+            self.num_qubits,
+            np.ascontiguousarray(self._initial[0]),
+            [_rust_step(step) for step in self._steps],
+            observables,
+            self._num_threads,
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_program"] = None  # a Rust object cannot be pickled; it is rebuilt on load
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self._backend == "rust":
+            if rust_problem() is None:
+                self._program = self._make_program()
+            else:  # unpickled where the extension is missing: same results, from NumPy
+                self._backend = "numpy"
+
+    def _position_array(self, position: dict[int, int]) -> NDArray[np.int64]:
+        """Gradient index of each parameter column, or -1, for the Rust program."""
+        out = np.full(self.num_parameters, -1, dtype=np.int64)
+        for column, k in position.items():
+            out[column] = k
+        return out
 
     @property
     def supports_gradient(self) -> bool:
@@ -451,6 +547,9 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         return [slice(i, min(i + self._chunk, n)) for i in range(0, n, self._chunk)]
 
     def _expectation(self, values: _Float) -> _Float:
+        if self._program is not None:
+            out = np.asarray(self._program.expectation(values), dtype=np.float64)
+            return out if self.n_outputs is not None else out[:, 0]
         if self.n_outputs is not None:
             return np.concatenate(
                 [
@@ -468,6 +567,13 @@ class StatevectorCompiledCircuit(CompiledCircuit):
     def _value_and_gradient(self, values: _Float, wrt: tuple[int, ...]) -> tuple[_Float, _Float]:
         n = values.shape[0]
         position, needed = self._needed(wrt)
+        if self._program is not None:
+            value, gradient = self._program.value_and_gradient(
+                values, self._position_array(position)
+            )
+            if self.n_outputs is not None:
+                return value, gradient
+            return value[:, 0], gradient[:, 0, :]
         if self.n_outputs is not None:
             k_out = self.n_outputs
             multi_value = np.empty((n, k_out), dtype=np.float64)
@@ -554,27 +660,31 @@ class StatevectorCompiledCircuit(CompiledCircuit):
 
         n = values.shape[0]
         first = needed[0]
-        split = np.empty((n, self._dim), dtype=np.complex128)
-        out = np.empty(self._out_shape(n), dtype=np.float64)
-        for b in self._batches(n):
-            chunk = values[b]
-            chunk_constant = _constant_columns(chunk)
-            before = self._forward(chunk, chunk_constant, stop=first)
-            split[b] = before
-            after = self._forward(chunk, chunk_constant, before, first)
-            out[b] = self._observe_all(after) if multi else self._observe(after)[0]
+        if self._program is not None:
+            split = np.asarray(self._program.states(values, first), dtype=np.complex128)
+            out = self._expectation(values)
+        else:
+            split = np.empty((n, self._dim), dtype=np.complex128)
+            out = np.empty(self._out_shape(n), dtype=np.float64)
+            for b in self._batches(n):
+                chunk = values[b]
+                chunk_constant = _constant_columns(chunk)
+                before = self._forward(chunk, chunk_constant, stop=first)
+                split[b] = before
+                after = self._forward(chunk, chunk_constant, before, first)
+                out[b] = self._observe_all(after) if multi else self._observe(after)[0]
         weights = self._check_row_weights(row_weights, out)
 
         gradient = np.zeros(len(wrt), dtype=np.float64)
         if not multi:
             gradient += self._collapsed_gradient(
-                split, weights, values[:1], needed, position, len(wrt), None
+                split, weights, values[:1], needed, position, len(wrt), 0
             )
             return out, gradient
         # One collapse per output k: sum_i c_ik <phi_i| U^dag O_k U |phi_i>.
-        for k, operator in enumerate(self._operators):
+        for k in range(len(self._operators)):
             gradient += self._collapsed_gradient(
-                split, weights[:, k], values[:1], needed, position, len(wrt), operator
+                split, weights[:, k], values[:1], needed, position, len(wrt), k
             )
         return out, gradient
 
@@ -586,9 +696,9 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         needed: list[int],
         position: dict[int, int],
         num_columns: int,
-        operator: Any,
+        index: int,
     ) -> _Float:
-        """Weighted gradient of one observable from the states ``split`` before the first gate."""
+        """Weighted gradient of observable ``index`` from the states ``split`` at the first gate."""
         n = split.shape[0]
         first = needed[0]
         # rho[a, b] = sum_i c_i phi_i[a] conj(phi_i[b]), accumulated in chunks.
@@ -603,6 +713,12 @@ class StatevectorCompiledCircuit(CompiledCircuit):
             return gradient
         lam = eigenvalues[keep]
         vectors = np.ascontiguousarray(eigenvectors[:, keep].T)
+        if self._program is not None:
+            grad = self._program.adjoint_from_states(
+                one, vectors, first, index, self._position_array(position)
+            )
+            return np.asarray(lam @ grad, dtype=np.float64)
+        operator = self._operators[index]
         # Every column used from the first trainable step on is constant: one row stands for all.
         for b in self._batches(len(lam)):
             k = b.stop - b.start
@@ -635,6 +751,12 @@ class StatevectorCompiledCircuit(CompiledCircuit):
         gradient = np.zeros(len(position), dtype=np.float64)
         if not needed:
             return out, gradient
+        if self._program is not None:
+            # Rows run in parallel and are summed in row order, whatever the thread count.
+            _, total = self._program.value_and_weighted_gradient(
+                values, self._position_array(position), np.ascontiguousarray(weights)
+            )
+            return out, np.asarray(total, dtype=np.float64)
         for batch in self._batches(values.shape[0]):
             _, grad = self._adjoint(
                 values[batch], needed, position, len(position), combine=weights[batch]
@@ -710,9 +832,11 @@ class StatevectorCompiledCircuit(CompiledCircuit):
 
 
 class StatevectorEngine(ExpectationEngine):
-    """Exact, noiseless, batched NumPy statevector simulator with adjoint gradients.
+    """Exact, noiseless, batched statevector simulator with adjoint gradients.
 
-    This is the default engine when no Estimator primitive is given. It supports any gate
+    This is the default engine when no Estimator primitive is given. It runs on NumPy, or on the
+    optional Rust extension ``qascade-rust`` (``pip install qascade[rust]``) when that is
+    installed; both give the same results to about 1e-12. It supports any gate
     without free parameters (via its matrix) and the Pauli rotations ``rx, ry, rz, p, rxx, ryy,
     rzz, rzx`` whose angle is ``a * p + b`` for a single parameter ``p``. A parameter may be
     shared by many gates. Observables are any Hermitian ``SparsePauliOp``. Qubit ordering
@@ -726,7 +850,21 @@ class StatevectorEngine(ExpectationEngine):
         Number of samples simulated at once. ``None`` chooses a size that keeps a chunk's
         state arrays cache-sized (about ``2**14`` amplitudes, at least 16 samples), which is
         several times faster than one large array, and never exceeds about 64 MiB per state
-        array. Results agree to rounding error (about 1e-15) whatever this setting.
+        array. Results agree to rounding error (about 1e-15) whatever this setting. Used by the
+        NumPy backend only.
+    backend : {"auto", "numpy", "rust"}, default="auto"
+        ``"auto"`` uses Rust when ``qascade_rust`` can be imported and its interface version
+        matches, else NumPy. The environment variable ``QASCADE_STATEVECTOR_BACKEND`` (``auto``,
+        ``numpy`` or ``rust``) replaces ``"auto"``, e.g. to force NumPy in a test run. An explicit
+        ``"numpy"`` or ``"rust"`` is never overridden. ``"rust"`` raises ``ImportError`` naming
+        ``pip install qascade[rust]`` when the extension is missing: a missing optional
+        dependency is an ``ImportError``, as in scikit-learn and pandas, and a bad value is a
+        ``ValueError``. The backend of a compiled circuit is ``compiled.backend``.
+    num_threads : int or None, default=None
+        Threads the Rust backend uses over samples; ``None`` uses all cores. Ignored by NumPy.
+        Results do not depend on it. The boosters' ``n_jobs`` runs several learners at once, each
+        with its own Rust pool, so with ``n_jobs > 1`` set ``num_threads`` to about
+        ``cores // n_jobs`` to avoid oversubscribing the machine.
 
     Examples
     --------
@@ -744,11 +882,22 @@ class StatevectorEngine(ExpectationEngine):
     6
     """
 
-    def __init__(self, *, max_qubits: int = 20, max_batch_size: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        max_qubits: int = 20,
+        max_batch_size: int | None = None,
+        backend: str = "auto",
+        num_threads: int | None = None,
+    ) -> None:
         self.max_qubits = _positive_int(max_qubits, "max_qubits")
         self.max_batch_size = (
             None if max_batch_size is None else _positive_int(max_batch_size, "max_batch_size")
         )
+        self.backend = check_backend(backend)
+        self.num_threads = check_num_threads(num_threads)
+        if self.backend == "rust":
+            resolve_backend("rust")  # fail here, not at the first compile
 
     @property
     def exact(self) -> bool:
@@ -796,9 +945,22 @@ class StatevectorEngine(ExpectationEngine):
             parameters,
             max_qubits=self.max_qubits,
             max_batch_size=self.max_batch_size,
+            backend=self.resolved_backend,
+            num_threads=self.num_threads,
         )
 
+    @property
+    def resolved_backend(self) -> str:
+        """``"numpy"`` or ``"rust"``: what ``backend`` (and the environment) select right now."""
+        return resolve_backend(self.backend)
+
     def __repr__(self) -> str:
+        shown = f"backend={self.backend!r}"
+        if self.backend == "auto":
+            shown += f", using={self.resolved_backend!r}"
+        if self.num_threads is not None:
+            shown += f", num_threads={self.num_threads}"
         return (
-            f"StatevectorEngine(max_qubits={self.max_qubits}, max_batch_size={self.max_batch_size})"
+            f"StatevectorEngine(max_qubits={self.max_qubits}, "
+            f"max_batch_size={self.max_batch_size}, {shown})"
         )
