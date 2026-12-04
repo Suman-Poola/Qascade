@@ -22,7 +22,7 @@ lists them.
 | 0.3: hardware runs and more models | Done. |
 | 0.4: a Rust engine | In progress: the engine, CI and the wheel and release workflow are merged; the first PyPI release of `qascade-rust` waits for the maintainer. |
 | 0.5: other frameworks | Done. |
-| 1.0: freeze | In progress: API review and documentation. |
+| 1.0: freeze | API review, deprecation policy and documentation done; waiting on the hosted docs site, a release that shows the 0.2 deprecation warnings, and the maintainer's approval to release. JOSS paper from about mid-May 2027. |
 | Project infrastructure | In progress. |
 
 ## What 1.0 means
@@ -159,10 +159,11 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
   rust-numpy, Rayon) implements values, per-sample gradients, the loss-weighted gradient and the
   batch-collapse adjoint; `StatevectorEngine(backend=..., num_threads=...)` selects it. Rust and
   NumPy agree to about 1e-15 per evaluation, report identical circuit counts, and Rust results
-  are bit-identical for any thread count. Measured on a 12-thread laptop: 2.2-5.5x faster than
-  NumPy on one thread (below the 10-30x estimated against 0.1.0rc1, since 0.2 already made the
-  NumPy engine faster and the kernels are not yet vectorised), and 7-33x on all threads;
-  booster fits with 6-9 qubits were 2.5-3.5x faster on one thread and 7-16x on all threads.
+  are bit-identical for any thread count. In the reference benchmarks (docs/benchmarks.md, a
+  12-thread laptop on mains power) engine operations are 1.7-6.4x faster than NumPy on one
+  thread (below the 10-30x estimated against 0.1.0rc1, since 0.2 already made the NumPy engine
+  faster and the kernels are not yet vectorised) and 2-24x on all threads; small fits gain
+  1.1-1.9x on one thread, larger ones more.
 - **Interface.** Python still analyses and fuses the circuit. It then passes the circuit to Rust
   as flat arrays: gate codes, qubits, parameter columns, angle slopes and offsets, and small gate
   matrices. Rust returns expectation values, per-sample gradients, and the loss-weighted gradient
@@ -213,8 +214,10 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
 
 ## 1.0: freeze
 
-- **Freeze the API.** Review it once more, including the name `estimator` for Qiskit primitives
-  (decision 15). Then freeze it and document the deprecation policy.
+- **Freeze the API.** Done: the review (decisions 75-76; `estimator` keeps its name) and the
+  deprecation policy (docs/api.md, with a test that the documented public names match each
+  module's `__all__`). The freeze takes effect when 1.0 is released, which also removes the 0.2
+  deprecations (decision 76).
 - **Documentation:**
   - a versioned, hosted site (the Read the Docs configuration is ready; the project still has
     to be imported on readthedocs.org);

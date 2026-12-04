@@ -17,8 +17,10 @@ and its gradient on every training row, for every learner, in every stage. The c
 each qubit). To speed up a run: use fewer rows or `batch_size`, lower `max_iter`, use fewer
 qubits, and try `n_jobs`. Use the built-in engine rather than a primitive, which needs
 parameter-shift gradients, and install the optional Rust engine (see
-[installation](installation.md#the-rust-engine)): it fitted boosters 2.5 to 3.5 times faster
-than NumPy on one core in our checks, and 7 to 16 times faster on twelve logical cores. To check a pipeline quickly, use a classical `weak_learner` such as
+[installation](installation.md#the-rust-engine)). In the [reference
+benchmarks](benchmarks.md#reference-results) its circuit evaluations are 1.7 to 6.4 times
+faster than NumPy on one core and up to about 20 times faster on twelve threads; whole fits gain
+less, most for larger circuits and more rows. To check a pipeline quickly, use a classical `weak_learner` such as
 `DecisionTreeRegressor(max_depth=1)`, which runs no circuits.
 
 ## How many qubits do I need? Must it equal the number of features?
