@@ -171,7 +171,14 @@ _TRANSPILE_CACHE = _TranspileCache(TRANSPILE_CACHE_SIZE)
 
 
 def clear_transpile_cache() -> None:
-    """Forget every cached transpiled circuit (for tests, or after changing a pass manager)."""
+    """Forget every cached transpiled circuit (for tests, or after changing a pass manager).
+
+    Examples
+    --------
+    >>> clear_transpile_cache()
+    >>> clear_transpile_cache() is None
+    True
+    """
     _TRANSPILE_CACHE.clear()
 
 
@@ -406,7 +413,16 @@ class PrimitiveEngine(ExpectationEngine):
 
     @property
     def exact(self) -> bool:
-        """True only for a ``StatevectorEstimator`` running at zero precision."""
+        """True only for a ``StatevectorEstimator`` running at zero precision.
+
+        Examples
+        --------
+        >>> from qiskit.primitives import StatevectorEstimator
+        >>> PrimitiveEngine(StatevectorEstimator()).exact
+        True
+        >>> PrimitiveEngine(StatevectorEstimator(), precision=0.01).exact
+        False
+        """
         if not isinstance(self.estimator, StatevectorEstimator):
             return False
         precision = self.precision
@@ -447,6 +463,20 @@ class PrimitiveEngine(ExpectationEngine):
         TypeError, ValueError
             For invalid circuits, observables or parameter lists, or a pass manager that
             introduces parameters.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.primitives import StatevectorEstimator
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = PrimitiveEngine(StatevectorEstimator()).compile(qc, SparsePauliOp('Z'))
+        >>> compiled.expectation(np.array([[np.pi / 3]])).round(6).tolist()
+        [0.5]
+        >>> compiled.usage.circuit_executions
+        1
         """
         return PrimitiveCompiledCircuit(self, circuit, observable, parameters)
 

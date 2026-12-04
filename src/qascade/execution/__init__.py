@@ -68,8 +68,8 @@ def resolve_engine(
 
     Examples
     --------
-    >>> resolve_engine(None)
-    StatevectorEngine(max_qubits=20, max_batch_size=None)
+    >>> resolve_engine(None).max_qubits
+    20
     >>> from qiskit.primitives import StatevectorEstimator
     >>> type(resolve_engine(StatevectorEstimator(), precision=0.01)).__name__
     'PrimitiveEngine'

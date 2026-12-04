@@ -181,7 +181,14 @@ class PennyLaneEngine(ExpectationEngine):
 
     @property
     def exact(self) -> bool:
-        """True when the device is analytic (has no finite number of shots)."""
+        """True when the device is analytic (has no finite number of shots).
+
+        Examples
+        --------
+        >>> import pennylane as qml  # doctest: +SKIP
+        >>> PennyLaneEngine(qml.device("default.qubit")).exact  # doctest: +SKIP
+        True
+        """
         shots = getattr(self.device, "shots", None)
         total = getattr(shots, "total_shots", shots)
         return total is None or total == 0
@@ -212,6 +219,19 @@ class PennyLaneEngine(ExpectationEngine):
         ------
         NotSupportedError
             If the circuit has a gate that cannot be converted.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> import pennylane as qml  # doctest: +SKIP
+        >>> engine = PennyLaneEngine(qml.device('default.qubit'))  # doctest: +SKIP
+        >>> compiled = engine.compile(qc, SparsePauliOp('Z'))  # doctest: +SKIP
+        >>> compiled.expectation(np.array([[np.pi / 3]])).round(6).tolist()  # doctest: +SKIP
+        [0.5]
         """
         return PennyLaneCompiledCircuit(self, circuit, observable, parameters)
 

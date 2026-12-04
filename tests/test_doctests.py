@@ -12,8 +12,7 @@ from typing import Any
 import pytest
 
 # Modules whose docstring examples are run as doctests and whose public names must have an
-# Examples section. qascade.execution is left out for now: it is being changed by the engine
-# work and its examples will be added after that merges.
+# Examples section.
 EXAMPLE_MODULES = [
     "qascade.boosting",
     "qascade.learners",
@@ -24,6 +23,7 @@ EXAMPLE_MODULES = [
     "qascade.serialization",
     "qascade.exceptions",
     "qascade.interop",
+    "qascade.execution",
 ]
 
 _EXAMPLES_SECTION = re.compile(r"^[ \t]*Examples[ \t]*\n[ \t]*-{3,}[ \t]*$", re.MULTILINE)

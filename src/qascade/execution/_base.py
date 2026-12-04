@@ -95,6 +95,14 @@ class ResourceUsage:
         -------
         ResourceUsage
             A new object with the same counts.
+
+        Examples
+        --------
+        >>> usage = ResourceUsage(circuit_executions=3)
+        >>> clone = usage.copy()
+        >>> clone.circuit_executions += 1
+        >>> usage.circuit_executions, clone.circuit_executions
+        (3, 4)
         """
         return ResourceUsage(**self.as_dict())
 
@@ -105,6 +113,11 @@ class ResourceUsage:
         -------
         dict of str to int
             Field name to count, in declaration order.
+
+        Examples
+        --------
+        >>> ResourceUsage(gradient_evaluations=1).as_dict()
+        {'expectation_evaluations': 0, 'gradient_evaluations': 1, 'circuit_executions': 0}
         """
         return {f.name: int(getattr(self, f.name)) for f in fields(self)}
 
@@ -146,6 +159,18 @@ class CompiledCircuit(ABC):
     n_bases : int
         Measurement bases charged per circuit execution: 1 for a single observable (no basis
         counting is done), the number of qubit-wise-commuting groups for a sequence.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from qiskit.circuit import Parameter, QuantumCircuit
+    >>> from qiskit.quantum_info import SparsePauliOp
+    >>> from qascade.execution import StatevectorEngine
+    >>> qc = QuantumCircuit(1)
+    >>> _ = qc.ry(Parameter('theta'), 0)
+    >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+    >>> isinstance(compiled, CompiledCircuit), compiled.num_parameters, compiled.n_outputs
+    (True, 1, None)
     """
 
     def __init__(
@@ -165,13 +190,39 @@ class CompiledCircuit(ABC):
 
     @property
     def num_parameters(self) -> int:
-        """Number of parameter columns expected in ``values``."""
+        """Number of parameter columns expected in ``values``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> compiled.num_parameters
+        1
+        """
         return len(self.parameters)
 
     @property
     @abstractmethod
     def supports_gradient(self) -> bool:
-        """Whether :meth:`value_and_gradient` is available for this circuit."""
+        """Whether :meth:`value_and_gradient` is available for this circuit.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> compiled.supports_gradient
+        True
+        """
 
     def expectation(self, values: ArrayLike) -> NDArray[np.float64]:
         """Evaluate the expectation value of the observable for a batch of parameter sets.
@@ -191,6 +242,18 @@ class CompiledCircuit(ABC):
         ------
         ValueError
             If ``values`` has the wrong shape or contains non-finite entries.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> compiled.expectation(np.array([[np.pi / 3]])).round(6).tolist()
+        [0.5]
         """
         return self._expectation_with_usage(values)[0]
 
@@ -220,6 +283,20 @@ class CompiledCircuit(ABC):
         -------
         int
             The increment of ``usage.circuit_executions`` that the call would produce.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> compiled.execution_cost(4)
+        4
+        >>> compiled.execution_cost(4, gradient=True)
+        12
         """
         n = int(n_rows)
         if n <= 0:
@@ -294,6 +371,19 @@ class CompiledCircuit(ABC):
         where ``G`` is the number of gate occurrences whose angle depends on a parameter in
         ``wrt``. With a sequence of ``K`` observables the first two grow to ``n * K`` and the
         executions are multiplied by :attr:`n_bases`.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> value, grad = compiled.value_and_gradient(np.array([[np.pi / 3]]), wrt=[0])
+        >>> value.round(6).tolist(), grad.round(6).tolist()
+        ([0.5], [[-0.866025]])
         """
         return self._gradient_call(values, wrt, None)
 
@@ -345,6 +435,21 @@ class CompiledCircuit(ABC):
         Usage is counted exactly as for :meth:`value_and_gradient` with the same ``values`` and
         ``wrt``: any shortcut is a simulation detail, and the hardware-equivalent cost of the
         per-row gradients is unchanged.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> _, grad = compiled.value_and_weighted_gradient(
+        ...     np.array([[np.pi / 3]]), wrt=[0], row_weights=lambda v: v
+        ... )
+        >>> grad.round(6).tolist()
+        [-0.433013]
         """
         return self._gradient_call(values, wrt, row_weights)
 
@@ -478,12 +583,25 @@ class ExpectationEngine(ABC):
 
     Subclasses are :class:`~qascade.execution.StatevectorEngine` (built-in exact simulator)
     and :class:`~qascade.execution.PrimitiveEngine` (any Qiskit ``BaseEstimatorV2``).
+
+    Examples
+    --------
+    >>> from qascade.execution import StatevectorEngine
+    >>> isinstance(StatevectorEngine(), ExpectationEngine)
+    True
     """
 
     @property
     @abstractmethod
     def exact(self) -> bool:
-        """True when results carry no sampling or device noise."""
+        """True when results carry no sampling or device noise.
+
+        Examples
+        --------
+        >>> from qascade.execution import StatevectorEngine
+        >>> StatevectorEngine().exact
+        True
+        """
 
     @abstractmethod
     def compile(
@@ -511,6 +629,18 @@ class ExpectationEngine(ABC):
         -------
         CompiledCircuit
             The compiled object.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> from qascade.execution import StatevectorEngine
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('Z'))
+        >>> type(compiled).__name__
+        'StatevectorCompiledCircuit'
         """
 
 

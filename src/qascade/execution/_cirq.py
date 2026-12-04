@@ -175,7 +175,13 @@ class CirqEngine(ExpectationEngine):
 
     @property
     def exact(self) -> bool:
-        """True unless the simulator was given a noise model (noisy runs are sampled)."""
+        """True unless the simulator was given a noise model (noisy runs are sampled).
+
+        Examples
+        --------
+        >>> CirqEngine().exact  # doctest: +SKIP
+        True
+        """
         cirq = _import_cirq()
         noise = getattr(self.simulator, "noise", None)
         return noise is None or noise is cirq.NO_NOISE or type(noise).__name__ == "_NoNoiseModel"
@@ -206,6 +212,17 @@ class CirqEngine(ExpectationEngine):
         ------
         NotSupportedError
             If the circuit has a gate that cannot be converted.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> qc = QuantumCircuit(1)
+        >>> _ = qc.ry(Parameter('theta'), 0)
+        >>> compiled = CirqEngine().compile(qc, SparsePauliOp('Z'))  # doctest: +SKIP
+        >>> compiled.expectation(np.array([[np.pi / 3]])).round(6).tolist()  # doctest: +SKIP
+        [0.5]
         """
         return CirqCompiledCircuit(self, circuit, observable, parameters)
 

@@ -901,7 +901,13 @@ class StatevectorEngine(ExpectationEngine):
 
     @property
     def exact(self) -> bool:
-        """Always True: results carry no sampling or device noise."""
+        """Always True: results carry no sampling or device noise.
+
+        Examples
+        --------
+        >>> StatevectorEngine().exact
+        True
+        """
         return True
 
     def compile(
@@ -938,6 +944,21 @@ class StatevectorEngine(ExpectationEngine):
             without a unitary matrix, or more than ``max_qubits`` qubits.
         TypeError, ValueError
             For invalid circuits, observables or parameter lists.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from qiskit.circuit import Parameter, QuantumCircuit
+        >>> from qiskit.quantum_info import SparsePauliOp
+        >>> a = Parameter('a')
+        >>> qc = QuantumCircuit(2)
+        >>> _ = qc.ry(a, 0)
+        >>> _ = qc.cx(0, 1)
+        >>> compiled = StatevectorEngine().compile(qc, SparsePauliOp('IZ'))
+        >>> compiled.expectation(np.array([[np.pi / 3]])).round(6).tolist()
+        [0.5]
+        >>> compiled.num_qubits, compiled.num_parameters
+        (2, 1)
         """
         return StatevectorCompiledCircuit(
             circuit,
@@ -951,7 +972,13 @@ class StatevectorEngine(ExpectationEngine):
 
     @property
     def resolved_backend(self) -> str:
-        """``"numpy"`` or ``"rust"``: what ``backend`` (and the environment) select right now."""
+        """``"numpy"`` or ``"rust"``: what ``backend`` (and the environment) select right now.
+
+        Examples
+        --------
+        >>> StatevectorEngine(backend='numpy').resolved_backend
+        'numpy'
+        """
         return resolve_backend(self.backend)
 
     def __repr__(self) -> str:
