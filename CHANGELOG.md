@@ -32,8 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `benchmarks/run.py --backend {numpy,rust,rust-all,all}` times the NumPy engine and Rust on one
   thread and on all cores, adds the weighted gradient and a single `QNNRegressor` fit, and prints
   speed-ups over NumPy.
-- Every public class, function and method outside `qascade.execution` has a runnable Examples
-  section in its docstring; `tests/test_doctests.py` runs them and fails when one is missing.
+- Every public class, function and method has a runnable Examples section in its docstring; `tests/test_doctests.py` runs them and fails when one is missing.
 - `QascadeError`, `NotSupportedError` and `BudgetExceededError` are exported from `qascade`, and
   the API reference states the deprecation policy that applies from 1.0. A test keeps the
   reference's table of public names equal to each module's `__all__`.
