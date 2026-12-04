@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `qascade.interop`: write the model circuit in Cirq or PennyLane. `from_cirq(circuit, feature_symbols,
+  weight_symbols)` and `from_pennylane(qfunc, n_wires, feature_args, weight_args)` return the Qiskit
+  circuit and parameters to pass to `CircuitRegressor`, and `observable_from_cirq` and
+  `observable_from_pennylane` convert the observable. Angles must be affine in one parameter, so
+  gradients keep working; templates such as `StronglyEntanglingLayers` are expanded.
 - An optional Rust engine, the separate package `qascade-rust` (`pip install "qascade[rust]"`,
   source in `rust/`, PyO3 and Rayon, one abi3 wheel per platform for Python 3.11+).
   `StatevectorEngine(backend="auto")` uses it when it is installed and its interface version

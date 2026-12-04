@@ -15,6 +15,7 @@ modules are public:
 | `qascade.losses` | `AbsoluteError`, `BaseLoss`, `CustomLoss`, `HuberLoss`, `LogLoss`, `MultinomialLoss`, `PoissonLoss`, `QuantileLoss`, `SquaredError`, `get_loss` |
 | `qascade.optimizers` | `SPSA`, `Adam`, `BaseOptimizer`, `OptimizerResult`, `ScipyOptimizer`, `SequentialMinimizer`, `get_optimizer` |
 | `qascade.execution` | `CirqEngine`, `CompiledCircuit`, `ExpectationEngine`, `PennyLaneEngine`, `PrimitiveEngine`, `ResourceUsage`, `StatevectorEngine`, `clear_transpile_cache`, `resolve_engine` |
+| `qascade.interop` | `from_cirq`, `from_pennylane`, `observable_from_cirq`, `observable_from_pennylane` |
 | `qascade.serialization` | `FORMAT_VERSION`, `load_model`, `save_model` |
 | `qascade.exceptions` | `BudgetExceededError`, `NotSupportedError`, `QascadeError` |
 
@@ -109,6 +110,10 @@ Loading runs a pickle, so only load files from a source you trust.
 ## Execution engines
 
 ::: qascade.execution
+
+## Circuits from other frameworks
+
+::: qascade.interop
 
 ## Exceptions
 

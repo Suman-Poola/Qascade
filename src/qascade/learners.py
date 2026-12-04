@@ -885,7 +885,9 @@ class CircuitRegressor(_BaseCircuitRegressor):
 
     The circuit's parameters are split into feature parameters (bound to the scaled inputs,
     one per feature) and weight parameters (trained). See the module docstring for the
-    training procedure.
+    training procedure. To write the circuit in Cirq or PennyLane, convert it with
+    :func:`qascade.interop.from_cirq` or :func:`qascade.interop.from_pennylane`, which return
+    the three leading arguments.
 
     Parameters
     ----------

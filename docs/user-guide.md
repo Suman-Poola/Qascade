@@ -622,6 +622,65 @@ for engine in (PennyLaneEngine(qml.device("default.qubit")), CirqEngine()):
     print(type(engine).__name__, reg.n_circuit_executions_)
 ```
 
+### Writing the circuit in PennyLane or Cirq
+
+`CircuitRegressor` takes a Qiskit circuit, and the functions in `qascade.interop` build one from
+a circuit written in Cirq or PennyLane. They are explicit on purpose: the learner's parameters
+stay plain Qiskit objects, so `clone`, `get_params` and pickling behave as for any other
+`CircuitRegressor`. Each converter returns `(circuit, feature_parameters, weight_parameters)`,
+so the result can be unpacked into the learner:
+
+<!-- docs-test: skip -->
+```python
+import cirq
+import pennylane as qml
+import sympy
+from qascade import CircuitRegressor
+from qascade.interop import (
+    from_cirq,
+    from_pennylane,
+    observable_from_cirq,
+    observable_from_pennylane,
+)
+
+# Cirq: sympy symbols are the features and the weights.
+a, b = cirq.LineQubit.range(2)
+x, w0, w1 = sympy.symbols("x w0 w1")
+circuit = cirq.Circuit(cirq.ry(x).on(a), cirq.CNOT(a, b), cirq.rx(w0).on(a), cirq.rz(w1).on(b))
+observable = observable_from_cirq(cirq.Z(a) + cirq.Z(b), [a, b])
+model = CircuitRegressor(*from_cirq(circuit, [x], [w0, w1]), observable, random_state=0)
+
+
+# PennyLane: a function of a feature array x and a weight array w.
+def qfunc(x, w):
+    qml.RY(x[0], wires=0)
+    qml.CNOT(wires=[0, 1])
+    qml.RX(w[0], wires=0)
+    qml.RZ(w[1], wires=1)
+
+
+observable = observable_from_pennylane(qml.PauliZ(0) + qml.PauliZ(1), 2)
+model = CircuitRegressor(*from_pennylane(qfunc, 2, 1, 2), observable, random_state=0)
+```
+
+The rules, in short:
+
+- Every gate angle must be `a * p + b` in a single symbol (Cirq) or a single entry of `x` or `w`
+  (PennyLane), so that parameter-shift gradients exist. A product such as `x * w`, a non-linear
+  function, or measurements raise `NotSupportedError`. Compute products outside the circuit.
+- Cirq: `rx ry rz`, the X/Y/Z/XX/YY/ZZ, CZ and CNOT power gates may carry symbols (a
+  `PowGate` with exponent `t` is a rotation by `pi * t`); other gates without symbols
+  (`H`, `S`, `T`, `CCX`, `cirq.MatrixGate`, ...) are converted exactly. Qubits map to Qiskit
+  qubit indices in `sorted(circuit.all_qubits())` order, or in the order of the `qubits`
+  argument.
+- PennyLane: the function is traced with NumPy arrays (`n + 2` runs for `n` parameters) to find
+  each angle's slope and offset. Gates `RX RY RZ PhaseShift IsingXX IsingYY IsingZZ` are direct;
+  `Rot`, `CRX/CRY/CRZ` and templates (`AngleEmbedding`, `StronglyEntanglingLayers`,
+  `BasicEntanglerLayers`) are expanded through their decompositions. The `n_wires` argument is a
+  count or the list of wire labels; the `i`-th wire becomes Qiskit qubit `i`.
+- Global phase is dropped, which cannot change an expectation value. Observables are converted
+  to Qiskit's little-endian Pauli labels.
+
 ## Saving and loading
 
 ```python
