@@ -31,13 +31,18 @@ Python 3.11 and later. Once it is installed, `StatevectorEngine` uses it automat
 [Engines and Qiskit backends](user-guide.md#engines-and-qiskit-backends) for the `backend`
 and `num_threads` options and the environment variable `QASCADE_STATEVECTOR_BACKEND`.
 
-To build it from source you need a Rust toolchain and [maturin](https://www.maturin.rs):
+`qascade-rust` has not been published on PyPI yet, so until its first release the `rust` extra
+cannot be resolved and the engine has to be built from source. That needs a Rust toolchain
+([rustup](https://rustup.rs); on Windows also the Visual Studio C++ build tools); pip then
+builds it with [maturin](https://www.maturin.rs):
 
 ```bash
-pip install maturin
-cd rust
-maturin develop --release
+git clone https://github.com/Suman-Poola/Qascade
+pip install ./Qascade/rust
 ```
+
+For development, `maturin develop --release` inside `rust/` rebuilds it into the active
+environment.
 
 ## From source
 

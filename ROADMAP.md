@@ -20,8 +20,8 @@ lists them.
 | 0.1.0: finish the first release | Code done. Documentation hosting, the DOI and the repository details are still to do. |
 | 0.2: API clean-up and a faster NumPy engine | Done. |
 | 0.3: hardware runs and more models | Done. |
-| 0.4: a Rust engine | In progress: packaging decided (separate `qascade-rust`). |
-| 0.5: other frameworks | In progress. |
+| 0.4: a Rust engine | In progress: the engine is merged; wheels, release workflow and the first PyPI release are next. |
+| 0.5: other frameworks | Done. |
 | 1.0: freeze | In progress: API review and documentation. |
 | Project infrastructure | In progress. |
 
@@ -155,6 +155,14 @@ adjoint gradient. These are `_forward`, `_observe` and `_adjoint` in
 `qascade/execution/_statevector.py`. These calculations move to Rust (decision 36). Everything
 else stays in Python: circuit analysis and gate fusion, losses, optimisers and boosting.
 
+- **Done (decisions 80-82): the engine.** `qascade-rust` (`rust/`: PyO3 0.30 with abi3-py311,
+  rust-numpy, Rayon) implements values, per-sample gradients, the loss-weighted gradient and the
+  batch-collapse adjoint; `StatevectorEngine(backend=..., num_threads=...)` selects it. Rust and
+  NumPy agree to about 1e-15 per evaluation, report identical circuit counts, and Rust results
+  are bit-identical for any thread count. Measured on a 12-thread laptop: 2.2-5.5x faster than
+  NumPy on one thread (below the 10-30x estimated against 0.1.0rc1, since 0.2 already made the
+  NumPy engine faster and the kernels are not yet vectorised), and 7-33x on all threads;
+  booster fits with 6-9 qubits were 2.5-3.5x faster on one thread and 7-16x on all threads.
 - **Interface.** Python still analyses and fuses the circuit. It then passes the circuit to Rust
   as flat arrays: gate codes, qubits, parameter columns, angle slopes and offsets, and small gate
   matrices. Rust returns expectation values, per-sample gradients, and the loss-weighted gradient
@@ -169,6 +177,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
     faster 0.2 engine before the work starts.
   - A 20-stage fit with 8-qubit learners took about 20 minutes on one core with 0.1.0rc1, so it
     should take a few minutes.
+- **Next: kernel tuning** (SIMD, a structure-of-arrays layout, re-tuning the collapse
+  threshold for Rust).
 - **Tooling.** PyO3 and rust-numpy bindings, built with maturin. CI builds wheels for Linux
   (x86_64, aarch64), macOS (arm64) and Windows (x86_64). One stable-ABI (abi3) wheel per
   platform covers Python 3.11–3.14.
@@ -192,7 +202,9 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
     change.
   - The flat circuit format designed for the Rust engine could serve as a framework-neutral
     format.
-- **PennyLane and Cirq circuits in `CircuitRegressor`.**
+- **Done. PennyLane and Cirq circuits in `CircuitRegressor`,** through `qascade.interop`:
+  `from_cirq` and `from_pennylane` return the Qiskit circuit and parameters, and
+  `observable_from_cirq` and `observable_from_pennylane` the observable.
 - **Done. OpenQASM 3 export** of a fitted learner's circuit: `to_qasm3()`, with
   `feature_parameter_values(X)` for the inputs and `observable_` for the observable.
 
@@ -206,8 +218,8 @@ else stays in Python: circuit analysis and gate fusion, losses, optimisers and b
   - done: tutorials (a first model, running on IBM hardware, custom circuits, and classical
     baselines), a background page drawn from the design memo, an FAQ, and an examples
     gallery with four scripts, all run by the documentation tests;
-  - an Examples section for every public method: done outside `qascade.execution`, which follows
-    once the Rust engine is merged.
+  - an Examples section for every public method: done outside `qascade.execution`, which is
+    next.
 - **JOSS paper.** JOSS expects about six months of public development history, so the earliest
   submission is about mid-May 2027.
 

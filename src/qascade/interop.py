@@ -262,6 +262,14 @@ def observable_from_cirq(observable: Any, qubits: Sequence[Any]) -> SparsePauliO
     ------
     ValueError
         If a term acts on a qubit that is not in ``qubits`` or has a complex coefficient.
+
+    Examples
+    --------
+    >>> import cirq  # doctest: +SKIP
+    >>> a, b = cirq.LineQubit.range(2)  # doctest: +SKIP
+    >>> observable_from_cirq(cirq.Z(a) * cirq.Z(b) + 0.5 * cirq.X(a), [a, b])  # doctest: +SKIP
+    SparsePauliOp(['ZZ', 'IX'],
+                  coeffs=[1. +0.j, 0.5+0.j])
     """
     cirq = _need("cirq", "cirq-core", "cirq")
     order = list(qubits)
@@ -529,6 +537,14 @@ def observable_from_pennylane(observable: Any, wires: int | Sequence[Any]) -> Sp
     ValueError
         If the operator is not a combination of Pauli terms, acts on an unknown wire, or has a
         complex coefficient.
+
+    Examples
+    --------
+    >>> import pennylane as qml  # doctest: +SKIP
+    >>> observable = qml.PauliZ(0) @ qml.PauliZ(1) + 0.5 * qml.PauliX(0)  # doctest: +SKIP
+    >>> observable_from_pennylane(observable, 2)  # doctest: +SKIP
+    SparsePauliOp(['ZZ', 'IX'],
+                  coeffs=[1. +0.j, 0.5+0.j])
     """
     _need("pennylane", "pennylane", "pennylane")
     labels = list(range(wires)) if isinstance(wires, (int, np.integer)) else list(wires)

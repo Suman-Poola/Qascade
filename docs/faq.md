@@ -16,7 +16,9 @@ and its gradient on every training row, for every learner, in every stage. The c
 `n_estimators`, `max_iter`, the number of rows and the qubit count (simulation cost doubles with
 each qubit). To speed up a run: use fewer rows or `batch_size`, lower `max_iter`, use fewer
 qubits, and try `n_jobs`. Use the built-in engine rather than a primitive, which needs
-parameter-shift gradients. To check a pipeline quickly, use a classical `weak_learner` such as
+parameter-shift gradients, and install the optional Rust engine (see
+[installation](installation.md#the-rust-engine)): it fitted boosters 2.5 to 3.5 times faster
+than NumPy on one core in our checks, and 7 to 16 times faster on twelve logical cores. To check a pipeline quickly, use a classical `weak_learner` such as
 `DecisionTreeRegressor(max_depth=1)`, which runs no circuits.
 
 ## How many qubits do I need? Must it equal the number of features?
@@ -29,7 +31,10 @@ least two works. Each extra qubit doubles simulation cost.
 ## Is it reproducible? What does `random_state` do?
 
 With the built-in engine, results are deterministic given `random_state`, and do not depend on
-`n_jobs`. A warm-started fit with a larger `n_estimators` equals one longer fit. Qascade never
+`n_jobs` or, with the Rust engine, on `num_threads`. The Rust and NumPy engines agree to
+rounding error, so a model fitted with one can differ from one fitted with the other in the
+last digits; pass `StatevectorEngine(backend="numpy")`, or set the environment variable
+`QASCADE_STATEVECTOR_BACKEND=numpy`, to pin the engine. A warm-started fit with a larger `n_estimators` equals one longer fit. Qascade never
 seeds NumPy's global generator. On a sampling backend or hardware, results also depend on the
 backend's randomness (for Aer, set `seed_simulator` in its run options). See
 [Reproducibility](user-guide.md#reproducibility).
@@ -79,7 +84,8 @@ files you trust.
 
 ## Does it use a GPU?
 
-No. The built-in simulator is NumPy on the CPU. With a primitive you can use any simulator that
+No. The built-in simulator runs on the CPU, in NumPy or, with the optional Rust engine, in
+Rust over all cores. With a primitive you can use any simulator that
 provides an Estimator V2, including GPU-enabled Aer builds, but Qascade does not set that up for
 you, and small circuits (the intended use) rarely benefit. GPU simulation is on the
 [roadmap](roadmap.md) as future work.

@@ -23,6 +23,7 @@ EXAMPLE_MODULES = [
     "qascade.callbacks",
     "qascade.serialization",
     "qascade.exceptions",
+    "qascade.interop",
 ]
 
 _EXAMPLES_SECTION = re.compile(r"^[ \t]*Examples[ \t]*\n[ \t]*-{3,}[ \t]*$", re.MULTILINE)
