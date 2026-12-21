@@ -12,15 +12,13 @@ Qiskit Estimator V2 primitive.
 The estimators are `QNNBoostRegressor` and `QNNBoostClassifier` (boosted quantum neural
 networks). Their default weak learner, `QNNRegressor`, is a small QCNN.
 
-**Status:** v0.1 pre-release. The API may change before 1.0.
+**Status:** version 0.5. The API is frozen at 1.0, which removes the parameters deprecated in 0.5.
 
 ## Installation
 
 ```bash
-pip install --pre qascade
+pip install qascade
 ```
-
-`--pre` is needed while the only release is a release candidate (`0.1.0rc1`).
 
 Optional extras:
 

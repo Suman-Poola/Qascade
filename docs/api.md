@@ -26,7 +26,7 @@ the private `qascade._typing` module only document what a parameter accepts.
 
 **Before 1.0.** The API can change in any minor release. A parameter that is removed or renamed
 keeps working for at least one minor release, with a `FutureWarning` that names the version it
-was deprecated in, the version it will be removed in, and its replacement. Version 0.2 did this
+was deprecated in, the version it will be removed in, and its replacement. Version 0.5 did this
 for the boosters' circuit, optimiser and backend parameters (`n_qubits`, `depth`, `conv_reps`,
 `share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`, `pass_manager`
 and `precision`, which now belong to the weak learner) and for the learners' `learning_rate`.

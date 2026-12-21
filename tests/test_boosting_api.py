@@ -70,7 +70,7 @@ def test_deprecated_booster_parameters_warn_and_match_weak_learner(data, target)
     assert len(record) == 1
     text = str(record[0].message)
     assert "n_qubits, max_iter" in text
-    assert "deprecated in qascade 0.2" in text
+    assert "deprecated in qascade 0.5" in text
     assert "removed in 1.0" in text
     assert "weak_learner=QNNRegressor(n_qubits=2, max_iter=3)" in text
     assert record[0].filename == __file__

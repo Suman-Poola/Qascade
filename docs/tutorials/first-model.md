@@ -9,7 +9,7 @@ each option in depth.
 ## Install
 
 ```bash
-pip install --pre qascade
+pip install qascade
 ```
 
 Qascade needs Python 3.11 or newer. See [Installation](../installation.md) for the optional

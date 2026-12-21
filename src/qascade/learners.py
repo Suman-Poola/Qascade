@@ -492,7 +492,7 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             )
         warnings.warn(
             f"The parameter learning_rate of {type(self).__name__} was deprecated in qascade "
-            "0.2 and will be removed in 1.0. Use learning_rate_init instead, for example "
+            "0.5 and will be removed in 1.0. Use learning_rate_init instead, for example "
             f"{type(self).__name__}(learning_rate_init={old!r}).",
             FutureWarning,
             stacklevel=5,
@@ -965,7 +965,7 @@ class CircuitRegressor(_BaseCircuitRegressor):
     learning_rate : float, default="deprecated"
         Old name of ``learning_rate_init``.
 
-        .. deprecated:: 0.2
+        .. deprecated:: 0.5
             Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes
@@ -1202,7 +1202,7 @@ class QNNRegressor(_BaseCircuitRegressor):
     learning_rate : float, default="deprecated"
         Old name of ``learning_rate_init``.
 
-        .. deprecated:: 0.2
+        .. deprecated:: 0.5
             Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes

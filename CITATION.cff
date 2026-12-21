@@ -1,4 +1,4 @@
-# Add `date-released` and `doi` (the Zenodo DOI for the release) when version 0.1.0 is released.
+# Add `doi` (the Zenodo DOI) once the repository is connected to Zenodo.
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata from this file."
 type: software
@@ -9,7 +9,8 @@ authors:
     email: spoola@imsa.edu
 repository-code: "https://github.com/Suman-Poola/Qascade"
 license: Apache-2.0
-version: "0.1.0"
+version: "0.5.0"
+date-released: "2026-12-21"
 keywords:
   - quantum machine learning
   - gradient boosting

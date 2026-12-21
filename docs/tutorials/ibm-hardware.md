@@ -7,7 +7,7 @@ that `qiskit_ibm_runtime.fake_provider` ships with. The parts that need an accou
 as skipped by the documentation tests.
 
 ```bash
-pip install --pre "qascade[aer,ibm]"
+pip install "qascade[aer,ibm]"
 ```
 
 The data and model sizes are tiny so the examples are quick. A real run uses more rows, more

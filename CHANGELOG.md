@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+The first release since 0.1.0rc1. It contains roadmap milestones 0.2 to 0.5, and it is the
+release that ships the deprecation warnings: the deprecated parameters are removed in 1.0. The
+optional Rust engine `qascade-rust` is not on PyPI yet, so the `rust` extra has to be built from
+source (see the installation guide).
+
 ### Added
 
 - `qascade.interop`: write the model circuit in Cirq or PennyLane. `from_cirq(circuit, feature_symbols,
