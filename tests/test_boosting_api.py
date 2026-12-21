@@ -25,6 +25,22 @@ from qascade.learners import CircuitRegressor, QNNRegressor
 from qascade.optimizers import SPSA
 
 
+def _of(category: type[Warning], record: Any) -> list[Any]:
+    """The warnings of ``category`` in ``record``.
+
+    Dependencies add warnings of their own (SciPy 2.0 deprecates the ``csr_matrix`` that Qiskit
+    builds), so the tests look only at the category that Qascade raises.
+    """
+    return [w for w in record if issubclass(w.category, category)]
+
+
+def _error_on_qascade_warnings() -> None:
+    """Inside ``warnings.catch_warnings()``: turn warnings into errors, except a dependency's
+    ``DeprecationWarning`` raised from its own code. Qascade's deprecations are FutureWarnings."""
+    warnings.simplefilter("error")
+    warnings.filterwarnings("ignore", category=DeprecationWarning, module="(?!qascade)")
+
+
 @pytest.fixture(scope="module")
 def data() -> tuple[Any, Any, Any, Any]:
     rng = np.random.default_rng(0)
@@ -50,6 +66,7 @@ def test_deprecated_booster_parameters_warn_and_match_weak_learner(data, target)
     ).fit(X, y)
     with pytest.warns(FutureWarning) as record:
         old = cls(n_qubits=2, max_iter=3, n_estimators=3, random_state=0).fit(X, y)
+    record = _of(FutureWarning, record)
     assert len(record) == 1
     text = str(record[0].message)
     assert "n_qubits, max_iter" in text
@@ -69,7 +86,7 @@ def test_single_deprecated_parameter_is_singular(data):
 def test_default_booster_equals_default_learner(data):
     X, y = data[0], data[1]
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        _error_on_qascade_warnings()
         default = QNNBoostRegressor(n_estimators=2, random_state=0).fit(X, y)
         explicit = QNNBoostRegressor(
             weak_learner=QNNRegressor(), n_estimators=2, random_state=0
@@ -132,6 +149,7 @@ def test_learning_rate_alias_warns_and_matches(make):
     new = make(max_iter=3, learning_rate_init=0.3, random_state=0).fit(X, y)
     with pytest.warns(FutureWarning, match="learning_rate of .* was deprecated") as record:
         old = make(max_iter=3, learning_rate=0.3, random_state=0).fit(X, y)
+    record = _of(FutureWarning, record)
     assert "learning_rate_init=0.3" in str(record[0].message)
     assert record[0].filename == __file__
     np.testing.assert_array_equal(old.weights_, new.weights_)
@@ -161,7 +179,7 @@ def test_learning_rate_init_with_other_optimizer_warns(optimizer):
     model = QNNRegressor(n_qubits=2, max_iter=8, optimizer=optimizer, learning_rate_init=0.2)
     with pytest.warns(UserWarning, match=r"learning_rate_init=0\.2 is ignored.*not 'adam'") as w:
         model.fit(X, X[:, 0])
-    assert w[0].filename == __file__
+    assert _of(UserWarning, w)[0].filename == __file__
 
 
 @pytest.mark.parametrize("optimizer", ["spsa", "adam", "Adam "])
@@ -169,7 +187,7 @@ def test_no_warning_without_learning_rate_init_or_with_adam(optimizer):
     X = np.linspace(-1, 1, 8).reshape(-1, 1)
     kwargs = {"learning_rate_init": 0.2} if optimizer.strip().lower() == "adam" else {}
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        _error_on_qascade_warnings()
         QNNRegressor(n_qubits=2, max_iter=2, optimizer=optimizer, **kwargs).fit(X, X[:, 0])
 
 
