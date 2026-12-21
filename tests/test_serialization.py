@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pytest
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -68,7 +69,7 @@ def test_manifest(tmp_path: Path, data: Any) -> None:
     assert manifest["versions"]["qascade"] == ser.__version__
     assert manifest["params"]["n_estimators"] == 5
     assert "DecisionTreeRegressor" in manifest["params"]["weak_learner"]
-    assert manifest["params"]["estimator"] == "deprecated"
+    assert "estimator" not in manifest["params"]
 
 
 def test_not_a_zip(tmp_path: Path) -> None:
@@ -186,9 +187,9 @@ def test_reattach_to_booster_and_learners(tmp_path: Path, data: Any) -> None:
     plain = load_model(path)
     assert all(lr.estimator is None for stage in plain.estimators_ for lr in stage)
     loaded = load_model(path, estimator=eng, pass_manager=pm)
-    # The booster's deprecated backend parameters stay unset; only its learners are attached.
-    assert loaded.estimator == "deprecated"
-    assert loaded.pass_manager == "deprecated"
+    # The booster has no backend parameters of its own; only its learners are attached.
+    assert "estimator" not in vars(loaded)
+    assert "pass_manager" not in vars(loaded)
     for stage in loaded.estimators_:
         for learner in stage:
             assert learner.estimator is eng
@@ -205,12 +206,17 @@ def test_bare_learner_roundtrip(tmp_path: Path) -> None:
     assert loaded.mean_ == 2.0
 
 
-def test_unpicklable_booster_backend_is_not_written(tmp_path: Path, data: Any) -> None:
-    X, _, _ = data
-    model = _regressor(data)
+class _KeepsBackend(_Dummy):
+    """A model whose pickled state keeps its backend parameters."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def test_unpicklable_backend_param_is_not_written(tmp_path: Path, data: Any) -> None:
+    X, y, _ = data
     backend = _Unpicklable()
-    # Boosters written by 0.1.0rc1 (and the deprecated parameters) still hold a backend.
-    model.set_params(estimator=backend, pass_manager=_Unpicklable())
+    model = _KeepsBackend(estimator=backend, pass_manager=_Unpicklable()).fit(X, y)
     path = tmp_path / "m.zip"
     save_model(model, path)
     assert model.estimator is backend  # the original is untouched
@@ -219,6 +225,49 @@ def test_unpicklable_booster_backend_is_not_written(tmp_path: Path, data: Any) -
     loaded = load_model(path)
     assert loaded.estimator is None
     np.testing.assert_array_equal(loaded.predict(X), model.predict(X))
+
+
+def _rewrite_model(path: Path, model: Any) -> None:
+    """Replace the pickled model in a saved file, keeping its manifest."""
+    with zipfile.ZipFile(path) as archive:
+        manifest = archive.read("manifest.json")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("manifest.json", manifest)
+        with archive.open("model.joblib", "w") as member:
+            joblib.dump(model, member)
+
+
+@pytest.mark.parametrize("version", ["0.1.0rc1", "0.5"])
+def test_file_with_removed_parameters_loads(tmp_path: Path, data: Any, version: str) -> None:
+    # Files written before 1.0 hold the parameters removed in 1.0: the boosters' learner
+    # settings and the learners' learning_rate.
+    from qascade.learners import QNNRegressor
+
+    X, y, _ = data
+    settings = {"n_qubits": 2, "max_iter": 1, "random_state": 0}
+    learner = QNNRegressor(**settings)
+    model = QNNBoostRegressor(weak_learner=learner, n_estimators=1, random_state=0).fit(X, y)
+    expected = model.predict(X)
+    path = tmp_path / "old.zip"
+    save_model(model, path)  # the manifest; the pickled model is replaced below
+    rc1 = version == "0.1.0rc1"
+    unset: dict[str, Any] = {"n_qubits": 4, "estimator": None, "pass_manager": None}
+    for name, value in unset.items():
+        setattr(model, name, value if rc1 else "deprecated")
+    for stage_learner in (model.weak_learner, model.estimators_[0][0]):
+        if rc1:  # 0.1.0rc1 stored learning_rate (default 0.1) and no learning_rate_init
+            del stage_learner.learning_rate_init
+            stage_learner.learning_rate = 0.1
+        else:
+            stage_learner.learning_rate = "deprecated"
+    _rewrite_model(path, model)
+    loaded = load_model(path)
+    assert not set(unset) & set(vars(loaded))
+    assert loaded.weak_learner.get_params() == QNNRegressor(**settings).get_params()
+    for stage_learner in (loaded.weak_learner, loaded.estimators_[0][0]):
+        assert "learning_rate" not in vars(stage_learner)
+        assert stage_learner.learning_rate_init is None
+    np.testing.assert_array_equal(loaded.predict(X), expected)
 
 
 def test_object_without_get_params_and_nan_param(tmp_path: Path) -> None:

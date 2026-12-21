@@ -30,8 +30,8 @@ was deprecated in, the version it will be removed in, and its replacement. Versi
 for the boosters' circuit, optimiser and backend parameters (`n_qubits`, `depth`, `conv_reps`,
 `share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`, `pass_manager`
 and `precision`, which now belong to the weak learner) and for the learners' `learning_rate`.
-They are removed when 1.0 is released, which comes after at least one release that shows their
-warnings.
+They were removed in 1.0, after at least one release that showed their warnings; passing them
+now raises a `TypeError`, and models saved with them by earlier versions still load.
 
 **From 1.0.** Qascade follows [semantic versioning](https://semver.org/). Patch releases fix
 bugs. Minor releases may add parameters, methods, optional features and engines, and may

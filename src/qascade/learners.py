@@ -59,7 +59,7 @@ from qiskit.circuit import Parameter, QuantumCircuit
 from qiskit.primitives import BaseEstimatorV2
 from qiskit.quantum_info import SparsePauliOp
 from sklearn.base import BaseEstimator, RegressorMixin, _fit_context, clone
-from sklearn.utils._param_validation import Hidden, Interval, StrOptions
+from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.validation import (
     _check_sample_weight,
     check_is_fitted,
@@ -111,10 +111,6 @@ _TRAINING_CONSTRAINTS: dict[str, Any] = {
     "optimizer": [str, BaseOptimizer],
     "max_iter": [Interval(Integral, 0, None, closed="left")],
     "learning_rate_init": [None, Interval(Real, 0.0, None, closed="neither")],
-    "learning_rate": [
-        Hidden(StrOptions({"deprecated"})),
-        Interval(Real, 0.0, None, closed="neither"),
-    ],
     "batch_size": [None, Interval(Integral, 1, None, closed="left")],
     "initial_weights": [None, "array-like"],
     "estimator": "no_validation",
@@ -337,7 +333,6 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
     optimizer: str | BaseOptimizer
     max_iter: int
     learning_rate_init: float | None
-    learning_rate: float | str
     batch_size: int | None
     initial_weights: ArrayLike | None
     random_state: int | np.random.RandomState | None
@@ -432,9 +427,16 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
             state["budget_exhausted_"] = False
         if "learning_rate_init" not in state:
             state = dict(state)
-            old = state.get("learning_rate", 0.1)
+            old = state.pop("learning_rate", 0.1)
             state["learning_rate_init"] = None if old == 0.1 else old
-            state["learning_rate"] = "deprecated"
+        if "learning_rate" in state:
+            # Models saved before 1.0 also store the ``learning_rate`` alias, ``"deprecated"``
+            # unless it was set; ``fit`` used a set alias in place of ``learning_rate_init``.
+            state = dict(state)
+            old = state.pop("learning_rate")
+            alias_set = not (isinstance(old, str) and old == "deprecated")
+            if alias_set and state["learning_rate_init"] is None:
+                state["learning_rate_init"] = old
         super().__setstate__(state)
 
     def attach(
@@ -479,29 +481,9 @@ class _BaseCircuitRegressor(RegressorMixin, BaseEstimator):
 
     # ------------------------------------------------------------------ helpers
 
-    def _resolve_learning_rate_init(self) -> float | None:
-        """Return ``learning_rate_init``, taking the deprecated ``learning_rate`` alias."""
-        old = self.learning_rate
-        if isinstance(old, str) and old == "deprecated":
-            return self.learning_rate_init
-        if self.learning_rate_init is not None:
-            raise ValueError(
-                f"learning_rate and learning_rate_init are both set on {type(self).__name__}; "
-                "learning_rate is the deprecated name of learning_rate_init, so set only "
-                "learning_rate_init."
-            )
-        warnings.warn(
-            f"The parameter learning_rate of {type(self).__name__} was deprecated in qascade "
-            "0.5 and will be removed in 1.0. Use learning_rate_init instead, for example "
-            f"{type(self).__name__}(learning_rate_init={old!r}).",
-            FutureWarning,
-            stacklevel=5,
-        )
-        return float(old)
-
     def _make_optimizer(self) -> BaseOptimizer | None:
         """Return the optimiser to use, or None when ``max_iter == 0`` (no weight training)."""
-        learning_rate_init = self._resolve_learning_rate_init()
+        learning_rate_init = self.learning_rate_init
         if self.max_iter == 0:
             return None
         is_adam = not isinstance(self.optimizer, BaseOptimizer) and (
@@ -962,11 +944,6 @@ class CircuitRegressor(_BaseCircuitRegressor):
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
-    learning_rate : float, default="deprecated"
-        Old name of ``learning_rate_init``.
-
-        .. deprecated:: 0.5
-            Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes
     ----------
@@ -1029,7 +1006,6 @@ class CircuitRegressor(_BaseCircuitRegressor):
         precision: float | None = None,
         max_circuit_executions: int | None = None,
         random_state: int | np.random.RandomState | None = None,
-        learning_rate: float | str = "deprecated",
     ) -> None:
         self.circuit = circuit
         self.feature_parameters = feature_parameters
@@ -1047,7 +1023,6 @@ class CircuitRegressor(_BaseCircuitRegressor):
         self.precision = precision
         self.max_circuit_executions = max_circuit_executions
         self.random_state = random_state
-        self.learning_rate = learning_rate
 
     @property
     def feature_capacity(self) -> int | None:
@@ -1199,11 +1174,6 @@ class QNNRegressor(_BaseCircuitRegressor):
     random_state : int, RandomState instance or None, default=None
         Seeds the initial weights, the optimiser and the mini-batches. With an int and an
         exact engine, ``fit`` is deterministic.
-    learning_rate : float, default="deprecated"
-        Old name of ``learning_rate_init``.
-
-        .. deprecated:: 0.5
-            Use ``learning_rate_init``. Removed in 1.0. Setting both raises ``ValueError``.
 
     Attributes
     ----------
@@ -1270,7 +1240,6 @@ class QNNRegressor(_BaseCircuitRegressor):
         precision: float | None = None,
         max_circuit_executions: int | None = None,
         random_state: int | np.random.RandomState | None = None,
-        learning_rate: float | str = "deprecated",
     ) -> None:
         self.n_qubits = n_qubits
         self.depth = depth
@@ -1292,7 +1261,6 @@ class QNNRegressor(_BaseCircuitRegressor):
         self.precision = precision
         self.max_circuit_executions = max_circuit_executions
         self.random_state = random_state
-        self.learning_rate = learning_rate
 
     @property
     def feature_capacity(self) -> int | None:
@@ -1440,7 +1408,6 @@ class _SharedOutputQNNRegressor(QNNRegressor):
         precision: float | None = None,
         max_circuit_executions: int | None = None,
         random_state: int | np.random.RandomState | None = None,
-        learning_rate: float | str = "deprecated",
     ) -> None:
         super().__init__(
             n_qubits,
@@ -1463,7 +1430,6 @@ class _SharedOutputQNNRegressor(QNNRegressor):
             precision=precision,
             max_circuit_executions=max_circuit_executions,
             random_state=random_state,
-            learning_rate=learning_rate,
         )
         self.n_outputs = n_outputs
 

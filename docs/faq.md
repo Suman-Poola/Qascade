@@ -99,11 +99,12 @@ as accurate and far cheaper. Use a classical `weak_learner` and scikit-learn's b
 controls and report the circuit-execution cost, as in the
 [baselines tutorial](tutorials/classical-baselines.md).
 
-## Why do I get a warning about deprecated booster parameters?
+## Why does a booster reject `n_qubits` or `max_iter` with a `TypeError`?
 
 Qascade 0.1 accepted `n_qubits`, `depth`, `max_iter` and similar settings directly on the
-boosters. They moved to the weak learner: use `weak_learner=QNNRegressor(n_qubits=..., ...)`. The
-old form still works, with a `FutureWarning`, until 1.0.
+boosters. They moved to the weak learner in 0.5 and were removed from the boosters in 1.0: use
+`weak_learner=QNNRegressor(n_qubits=..., ...)`. Likewise, `QNNRegressor(learning_rate=...)` is
+now `learning_rate_init`. Models saved by earlier versions still load.
 
 ## Why does my gradient-based fit fail on a custom circuit?
 

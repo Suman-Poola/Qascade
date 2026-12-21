@@ -414,6 +414,20 @@ def test_reproducible_and_independent_of_n_jobs():
     np.testing.assert_array_equal(a.decision_function(X), b.decision_function(X))
 
 
+@pytest.mark.parametrize(
+    "learner",
+    [Ridge(), DecisionTreeRegressor(max_depth=3, min_weight_fraction_leaf=0.01)],
+    ids=["ridge", "tree_min_weight_fraction_leaf"],
+)
+def test_class_weight_check_without_tiny_weight_leaves(learner):
+    # The check that expected_failed_checks excuses for tree learners holds for Ridge and for
+    # trees that cannot grow leaves of down-weighted rows only.
+    from sklearn.utils.estimator_checks import check_class_weight_classifiers
+
+    model = QNNBoostClassifier(weak_learner=learner, n_estimators=25, random_state=0)
+    check_class_weight_classifiers("QNNBoostClassifier", model)
+
+
 @pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
 def test_sample_weight_equivalence_with_tie_free_learner(cls):
     # The check that expected_failed_checks excuses for tree learners holds for Ridge.
@@ -458,13 +472,15 @@ def test_unfitted_classifier_raises_not_fitted(method):
 def test_expected_failed_checks():
     tree_booster = QNNBoostRegressor(weak_learner=_tree())
     assert "check_sample_weight_equivalence_on_dense_data" in expected_failed_checks(tree_booster)
-    only_n_iter = {"check_non_transformer_estimators_n_iter"}
-    assert set(expected_failed_checks(QNNBoostRegressor(weak_learner=Ridge()))) == only_n_iter
+    assert expected_failed_checks(QNNBoostRegressor(weak_learner=Ridge())) == {}
+    assert expected_failed_checks(QNNBoostRegressor()) == {}
     tree_classifier = QNNBoostClassifier(weak_learner=_tree())
-    tie_check = "check_sample_weight_equivalence_on_dense_data"
-    assert tie_check in expected_failed_checks(tree_classifier)
-    classifier_failed = set(expected_failed_checks(QNNBoostClassifier(weak_learner=Ridge())))
-    assert classifier_failed == only_n_iter | {"check_class_weight_classifiers"}
+    assert set(expected_failed_checks(tree_classifier)) == {
+        "check_sample_weight_equivalence_on_dense_data",
+        "check_class_weight_classifiers",
+    }
+    assert expected_failed_checks(QNNBoostClassifier(weak_learner=Ridge())) == {}
+    assert expected_failed_checks(QNNBoostClassifier()) == {}
     assert not hasattr(
         QNNBoostRegressor(weak_learner=_tree()).fit([[0.0], [1.0]], [0, 1]), "n_iter_"
     )

@@ -137,12 +137,12 @@ The booster keeps only boosting parameters, so `GridSearchCV` reaches the learne
 as `weak_learner__n_qubits`, `weak_learner__max_iter` and so on, as in scikit-learn's own
 ensembles.
 
-!!! note "Deprecated booster parameters"
+!!! note "Removed booster parameters"
     Qascade 0.1 also accepted `n_qubits`, `depth`, `conv_reps`, `share_weights`, `feature_map`,
     `ansatz`, `optimizer`, `max_iter`, `estimator`, `pass_manager` and `precision` on the
-    boosters. They still work, with a `FutureWarning`, until 1.0; combining them with an
-    explicit `weak_learner` is an error. `QNNRegressor(learning_rate=...)` is likewise
-    deprecated in favour of `learning_rate_init`.
+    boosters. They were deprecated in 0.5 and removed in 1.0, so passing them raises a
+    `TypeError`; set them on the weak learner instead. `QNNRegressor(learning_rate=...)` was
+    likewise replaced by `learning_rate_init`. Models saved by earlier versions still load.
 
 ### Choosing a circuit
 
@@ -885,8 +885,7 @@ The boosters follow scikit-learn conventions and are checked with `check_estimat
 checks cannot apply and are excused in `qascade.boosting.expected_failed_checks`: the
 sample-weight equivalence check for either booster with a decision-tree weak learner (trees
 break exact split ties by rounding, which differs between weighted and repeated residuals and
-between platforms), and
-`check_non_transformer_estimators_n_iter` (the deprecated `max_iter` parameter forwards to the
-default learner's optimiser and is not an iteration limit of the booster; the stage count is
-`n_estimators_`; the excusal goes when `max_iter` is removed in 1.0). See the [decision log](decisions.md) for
-details.
+between platforms), and `check_class_weight_classifiers` for the classifier with a decision-tree
+weak learner (a tree can grow leaves that hold only down-weighted rows, which the check prevents
+for scikit-learn's own trees with `min_weight_fraction_leaf`). See the
+[decision log](decisions.md) for details.

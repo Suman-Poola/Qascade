@@ -10,8 +10,9 @@ A model is stored as one zip file with two members:
     The model, written with :func:`joblib.dump`.
 
 Backend objects (the ``estimator`` and ``pass_manager`` parameters) are never written. Weak
-learners drop them in ``__getstate__``; the booster's own parameters are cleared on a shallow
-copy before it is pickled. Pass them again to :func:`load_model` to re-attach them.
+learners drop them in ``__getstate__``; on any other model with such parameters they are
+cleared on a shallow copy before it is pickled. Pass them again to :func:`load_model` to
+re-attach them.
 
 .. warning::
    The file contains a pickle. Loading it can execute arbitrary code, so only load files from
@@ -69,21 +70,12 @@ def _major_minor(version: str) -> tuple[str, ...]:
     return tuple(version.split(".")[:2])
 
 
-def _is_deprecated_default(value: Any) -> bool:
-    """Whether a parameter still has the ``"deprecated"`` default (it was never set)."""
-    return isinstance(value, str) and value == "deprecated"
-
-
 def _without_backends(model: Any) -> Any:
     """Return ``model`` itself, or a shallow copy with backend parameters set to ``None``."""
     if not hasattr(model, "get_params"):
         return model
     params = model.get_params(deep=False)
-    held = [
-        name
-        for name in _BACKEND_PARAMS
-        if params.get(name) is not None and not _is_deprecated_default(params[name])
-    ]
+    held = [name for name in _BACKEND_PARAMS if params.get(name) is not None]
     if not held:
         return model
     clean = copy.copy(model)
@@ -227,9 +219,7 @@ def _attach(model: Any, estimator: Any, pass_manager: Any) -> None:
     if hasattr(model, "get_params"):
         params = model.get_params(deep=False)
         for name, value in (("estimator", estimator), ("pass_manager", pass_manager)):
-            # A booster's deprecated backend parameters stay unset; its learners are
-            # re-attached below.
-            if name in params and not _is_deprecated_default(params[name]):
+            if name in params:
                 setattr(model, name, value)
     if hasattr(model, "attach"):
         model.attach(estimator=estimator, pass_manager=pass_manager)

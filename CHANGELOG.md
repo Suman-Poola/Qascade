@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The parameters deprecated in 0.5: the boosters' `n_qubits`, `depth`, `conv_reps`,
+  `share_weights`, `feature_map`, `ansatz`, `optimizer`, `max_iter`, `estimator`,
+  `pass_manager` and `precision` (use `weak_learner=QNNRegressor(...)`, or `attach()` for a
+  backend after loading), and the `learning_rate` of `QNNRegressor` and `CircuitRegressor`
+  (use `learning_rate_init`). Passing them raises `TypeError`. Models saved by earlier
+  versions still load: a booster's learner settings become `weak_learner=QNNRegressor(...)`
+  when it used the default learner, and a learner's `learning_rate` becomes
+  `learning_rate_init`. `expected_failed_checks` no longer excuses
+  `check_non_transformer_estimators_n_iter`, and excuses `check_class_weight_classifiers`
+  only for the classifier with a decision-tree weak learner.
+
 ## [0.5.0] - 2026-12-21
 
 The first release since 0.1.0rc1. It contains roadmap milestones 0.2 to 0.5, and it is the

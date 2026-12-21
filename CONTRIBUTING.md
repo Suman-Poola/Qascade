@@ -107,7 +107,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for what is measured and how to rea
 ## Deprecating a parameter
 
 Public parameters follow the rules in [docs/api.md](docs/api.md#api-stability). To deprecate a
-parameter, follow the pattern used in 0.5 (`boosting.py` and `learners.py`):
+parameter, follow the pattern used in 0.5 (`boosting.py` and `learners.py` in that release):
 
 - **Default:** change the default to the string `"deprecated"`, and allow that value in
   `_parameter_constraints` with `Hidden(StrOptions({"deprecated"}))`, so it stays out of the
@@ -122,6 +122,8 @@ parameter, follow the pattern used in 0.5 (`boosting.py` and `learners.py`):
 - **Tests:** check the warning with `pytest.warns(FutureWarning)`, and check the forwarded value.
 - **Changelog:** add an entry under `### Deprecated` in `CHANGELOG.md` that names the parameters
   and the replacement.
+- **Removal:** when the parameter is removed, saved models must still load: drop or migrate the
+  old attribute in `__setstate__`, and list the removal under `### Removed`.
 
 ## Pull request process
 

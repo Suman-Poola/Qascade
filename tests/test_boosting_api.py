@@ -1,7 +1,8 @@
 """Tests for the booster and learner parameter API of decision 39.
 
 The boosters keep only boosting parameters; learner settings go to ``weak_learner``. The old
-booster parameters and ``QNNRegressor(learning_rate=...)`` still work with a ``FutureWarning``.
+booster parameters and ``QNNRegressor(learning_rate=...)``, deprecated in 0.5, were removed in
+1.0: passing them raises ``TypeError``, and models saved with them still load.
 """
 
 from __future__ import annotations
@@ -14,10 +15,10 @@ import numpy as np
 import pytest
 from qiskit.circuit import ParameterVector, QuantumCircuit
 from qiskit.primitives import StatevectorEstimator
+from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import GridSearchCV
 from sklearn.tree import DecisionTreeRegressor
-from sklearn.utils._param_validation import InvalidParameterError
 
 from qascade.boosting import QNNBoostClassifier, QNNBoostRegressor
 from qascade.exceptions import QascadeError
@@ -52,35 +53,37 @@ def data() -> tuple[Any, Any, Any, Any]:
 
 
 # --------------------------------------------------------------------------------------------
-# deprecated booster parameters
+# booster parameters removed in 1.0
 # --------------------------------------------------------------------------------------------
 
-
-@pytest.mark.parametrize("target", [1, 2, 3], ids=["regression", "binary", "multiclass"])
-def test_deprecated_booster_parameters_warn_and_match_weak_learner(data, target):
-    X = data[0]
-    y = data[target]
-    cls = QNNBoostRegressor if target == 1 else QNNBoostClassifier
-    new = cls(
-        weak_learner=QNNRegressor(n_qubits=2, max_iter=3), n_estimators=3, random_state=0
-    ).fit(X, y)
-    with pytest.warns(FutureWarning) as record:
-        old = cls(n_qubits=2, max_iter=3, n_estimators=3, random_state=0).fit(X, y)
-    record = _of(FutureWarning, record)
-    assert len(record) == 1
-    text = str(record[0].message)
-    assert "n_qubits, max_iter" in text
-    assert "deprecated in qascade 0.5" in text
-    assert "removed in 1.0" in text
-    assert "weak_learner=QNNRegressor(n_qubits=2, max_iter=3)" in text
-    assert record[0].filename == __file__
-    predict = "predict" if target == 1 else "decision_function"
-    np.testing.assert_array_equal(getattr(old, predict)(X), getattr(new, predict)(X))
+#: The learner parameters the boosters took before 1.0, with their 0.1.0rc1 defaults.
+REMOVED_BOOSTER_PARAMS = {
+    "n_qubits": 4,
+    "depth": None,
+    "conv_reps": 1,
+    "share_weights": True,
+    "feature_map": "angle",
+    "ansatz": "qcnn",
+    "optimizer": "adam",
+    "max_iter": 50,
+    "estimator": None,
+    "pass_manager": None,
+    "precision": None,
+}
 
 
-def test_single_deprecated_parameter_is_singular(data):
-    with pytest.warns(FutureWarning, match=r"The parameter max_iter of QNNBoostRegressor was"):
-        QNNBoostRegressor(max_iter=2, n_estimators=1, random_state=0).fit(data[0], data[1])
+@pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
+@pytest.mark.parametrize("name", list(REMOVED_BOOSTER_PARAMS))
+def test_removed_booster_parameters_raise_type_error(cls, name):
+    with pytest.raises(TypeError, match=f"unexpected keyword argument '{name}'"):
+        cls(**{name: REMOVED_BOOSTER_PARAMS[name]})
+
+
+@pytest.mark.parametrize("cls", [QNNBoostRegressor, QNNBoostClassifier])
+def test_removed_booster_parameters_are_not_parameters(cls):
+    assert not set(REMOVED_BOOSTER_PARAMS) & set(cls().get_params(deep=False))
+    with pytest.raises(ValueError, match="Invalid parameter 'max_iter'"):
+        cls().set_params(max_iter=3)
 
 
 def test_default_booster_equals_default_learner(data):
@@ -95,30 +98,65 @@ def test_default_booster_equals_default_learner(data):
     assert isinstance(default.estimators_[0][0], QNNRegressor)
 
 
-def test_deprecated_parameters_with_weak_learner_raise(data):
-    model = QNNBoostRegressor(weak_learner=QNNRegressor(n_qubits=2), n_qubits=2, max_iter=1)
-    with pytest.raises(ValueError, match=r"n_qubits, max_iter.*cannot be combined"):
-        model.fit(data[0], data[1])
-    with pytest.raises(ValueError, match="cannot be combined with weak_learner"):
-        QNNBoostClassifier(weak_learner=DecisionTreeRegressor(), precision=None).fit(
-            data[0], data[2]
-        )
+def _old_booster_state(model: Any, removed: dict[str, Any]) -> dict[str, Any]:
+    """The pickled state of ``model`` as a booster saved before 1.0 with ``removed`` stored."""
+    state = model.__getstate__()
+    state.update(removed)
+    return state
 
 
-def test_deprecated_parameters_keep_their_validation():
-    X = np.zeros((4, 2))
-    for kwargs in ({"n_qubits": 1}, {"conv_reps": 0}, {"max_iter": -1}):
-        with pytest.raises(InvalidParameterError):
-            QNNBoostRegressor(**kwargs).fit(X, np.arange(4.0))
+def _restore(cls: type, state: dict[str, Any]) -> Any:
+    restored = cls.__new__(cls)
+    restored.__setstate__(state)
+    return restored
 
 
-def test_deprecated_parameters_survive_get_params_and_clone():
-    from sklearn.base import clone
+@pytest.mark.parametrize(
+    "removed",
+    [REMOVED_BOOSTER_PARAMS, dict.fromkeys(REMOVED_BOOSTER_PARAMS, "deprecated")],
+    ids=["0.1.0rc1", "0.5"],
+)
+@pytest.mark.parametrize("target", [1, 2], ids=["regressor", "classifier"])
+def test_old_boosters_with_unset_learner_parameters_load(data, removed, target):
+    X, y = data[0], data[target]
+    cls = QNNBoostRegressor if target == 1 else QNNBoostClassifier
+    model = cls(weak_learner=DecisionTreeRegressor(max_depth=2), n_estimators=3, random_state=0)
+    model.fit(X, y)
+    state = _old_booster_state(model, removed)
+    state["weak_learner"] = None  # what a booster with the default learner stored
+    restored = _restore(cls, state)
+    assert not set(REMOVED_BOOSTER_PARAMS) & set(vars(restored))
+    assert restored.get_params(deep=False) == {**model.get_params(deep=False), "weak_learner": None}
+    assert clone(restored).weak_learner is None
+    np.testing.assert_array_equal(restored.predict(X), model.predict(X))
 
-    model = QNNBoostRegressor(n_qubits=3)
-    assert model.get_params()["max_iter"] == "deprecated"
-    assert clone(model).n_qubits == 3
-    assert clone(model).max_iter == "deprecated"
+
+def test_old_booster_learner_settings_become_the_weak_learner(data):
+    X, y = data[0], data[1]
+    learner = QNNRegressor(n_qubits=2, max_iter=1)
+    model = QNNBoostRegressor(weak_learner=learner, n_estimators=1, random_state=0).fit(X, y)
+    state = _old_booster_state(model, {**REMOVED_BOOSTER_PARAMS, "n_qubits": 2, "max_iter": 1})
+    state["weak_learner"] = None  # 0.1.0rc1 and 0.5 built the learner from n_qubits, max_iter
+    restored = _restore(QNNBoostRegressor, state)
+    assert not set(REMOVED_BOOSTER_PARAMS) & set(vars(restored))
+    assert isinstance(restored.weak_learner, QNNRegressor)
+    assert restored.weak_learner.get_params() == learner.get_params()
+    np.testing.assert_array_equal(restored.predict(X), model.predict(X))
+    # A warm-start continuation adds stages of the same learner, as before.
+    restored.set_params(warm_start=True, n_estimators=2).fit(X, y)
+    longer = QNNBoostRegressor(weak_learner=learner, n_estimators=2, random_state=0).fit(X, y)
+    np.testing.assert_array_equal(restored.predict(X), longer.predict(X))
+
+
+def test_old_booster_settings_next_to_a_weak_learner_are_dropped(data):
+    X, y = data[0], data[1]
+    tree = DecisionTreeRegressor(max_depth=2)
+    model = QNNBoostRegressor(weak_learner=tree, n_estimators=2, random_state=0).fit(X, y)
+    # 0.1.0rc1 ignored these next to weak_learner; 0.5 refused to fit with them.
+    restored = _restore(QNNBoostRegressor, _old_booster_state(model, {"n_qubits": 2}))
+    assert "n_qubits" not in vars(restored)
+    assert restored.weak_learner.get_params() == tree.get_params()
+    np.testing.assert_array_equal(restored.predict(X), model.predict(X))
 
 
 # --------------------------------------------------------------------------------------------
@@ -143,24 +181,10 @@ def _learner_cases() -> list[Any]:
 
 
 @pytest.mark.parametrize("make", _learner_cases())
-def test_learning_rate_alias_warns_and_matches(make):
-    X = np.linspace(-1, 1, 12).reshape(-1, 1)
-    y = np.sin(X[:, 0])
-    new = make(max_iter=3, learning_rate_init=0.3, random_state=0).fit(X, y)
-    with pytest.warns(FutureWarning, match="learning_rate of .* was deprecated") as record:
-        old = make(max_iter=3, learning_rate=0.3, random_state=0).fit(X, y)
-    record = _of(FutureWarning, record)
-    assert "learning_rate_init=0.3" in str(record[0].message)
-    assert record[0].filename == __file__
-    np.testing.assert_array_equal(old.weights_, new.weights_)
-    np.testing.assert_array_equal(old.predict(X), new.predict(X))
-
-
-@pytest.mark.parametrize("make", _learner_cases())
-def test_learning_rate_and_learning_rate_init_together_raise(make):
-    X = np.linspace(-1, 1, 6).reshape(-1, 1)
-    with pytest.raises(ValueError, match="learning_rate and learning_rate_init are both set"):
-        make(max_iter=1, learning_rate=0.1, learning_rate_init=0.1).fit(X, X[:, 0])
+def test_learning_rate_is_removed_from_learners(make):
+    with pytest.raises(TypeError, match="unexpected keyword argument 'learning_rate'"):
+        make(learning_rate=0.3)
+    assert "learning_rate" not in make().get_params()
 
 
 def test_learning_rate_init_default_is_the_adam_default():
@@ -191,18 +215,29 @@ def test_no_warning_without_learning_rate_init_or_with_adam(optimizer):
         QNNRegressor(n_qubits=2, max_iter=2, optimizer=optimizer, **kwargs).fit(X, X[:, 0])
 
 
-def test_models_saved_by_rc1_gain_learning_rate_init():
+@pytest.mark.parametrize(
+    ("stored", "learning_rate_init"),
+    [
+        ({"learning_rate": 0.25}, 0.25),  # 0.1.0rc1: learning_rate, default 0.1
+        ({"learning_rate": 0.1}, None),
+        ({"learning_rate_init": None, "learning_rate": 0.25}, 0.25),  # 0.5: the alias was set
+        ({"learning_rate_init": 0.3, "learning_rate": "deprecated"}, 0.3),
+        ({"learning_rate_init": None, "learning_rate": "deprecated"}, None),
+    ],
+)
+def test_models_saved_with_learning_rate_gain_learning_rate_init(stored, learning_rate_init):
     X = np.linspace(-1, 1, 8).reshape(-1, 1)
     model = QNNRegressor(n_qubits=2, max_iter=2, random_state=0).fit(X, X[:, 0])
     state = model.__getstate__()
     del state["learning_rate_init"]
-    state["learning_rate"] = 0.25  # what 0.1.0rc1 stored
+    state.update(stored)
     restored = QNNRegressor.__new__(QNNRegressor)
     restored.__setstate__(state)
-    assert restored.learning_rate_init == 0.25
-    assert restored.learning_rate == "deprecated"
+    assert restored.learning_rate_init == learning_rate_init
+    assert "learning_rate" not in vars(restored)
     np.testing.assert_array_equal(restored.predict(X), model.predict(X))
-    assert restored.get_params()["learning_rate_init"] == 0.25
+    assert restored.get_params()["learning_rate_init"] == learning_rate_init
+    assert clone(restored).learning_rate_init == learning_rate_init
 
 
 # --------------------------------------------------------------------------------------------
