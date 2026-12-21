@@ -454,7 +454,7 @@ class Adam(BaseOptimizer):
         self.decay = decay
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # Instances pickled before 0.2 (for example inside a saved learner) lack the schedule
+        # Instances pickled by 0.1.0rc1 (for example inside a saved learner) lack the schedule
         # parameters; give them the defaults so ``get_params``, ``clone`` and ``minimize`` work.
         state = {"schedule": None, "clip_norm": None, "decay": 0.95, **state}
         super().__setstate__(state)
